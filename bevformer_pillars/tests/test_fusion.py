@@ -6,22 +6,21 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
-from PIL import Image
-
-from mmdet3d.registry import DATASETS, MODELS
-from mmdet3d.structures import Det3DDataSample, LiDARInstance3DBoxes
 from mmengine.config import Config
 from mmengine.dataset import Compose, pseudo_collate
 from mmengine.structures import InstanceData, PixelData
+from PIL import Image
 from projects.bevformer_pillars.models.encoders.view_transform import (
     project_reference_points,
 )
 from projects.bevformer_pillars.tests.helpers import (
-    OCC_CONFIG,
     SINGLE_SCALE_CONFIG,
     build_small_model,
     image_meta,
 )
+
+from mmdet3d.registry import DATASETS, MODELS
+from mmdet3d.structures import Det3DDataSample, LiDARInstance3DBoxes
 
 
 @pytest.mark.parametrize("with_positive", [False, True])
@@ -273,8 +272,8 @@ def test_default_model_on_nuscenes_demo(cfg):
         ("bbox_head", "map_head", "occ_head"),
     ],
 )
-def test_model_optional_heads_without_inactive_labels(cfg, enabled, monkeypatch):
-    config = Config.fromfile(OCC_CONFIG)
+def test_model_optional_heads_without_inactive_labels(occ_cfg, enabled, monkeypatch):
+    config = occ_cfg
     for name in ("bbox_head", "map_head", "occ_head"):
         if name not in enabled:
             config.model.pop(name)

@@ -9,7 +9,7 @@
 | 要修改的内容 | 对应文件 |
 | --- | --- |
 | 检测范围、柱宽、BEV 分辨率与轴顺序 | [网格配置](configs/bev_grid.py) · [格心与索引](geometry/grid.py) · [占用裁剪范围](geometry/occ_grid.py) |
-| 模型组装、模态融合和预训练权重 | [模型配置](configs/bevformer_pillars_r50_nuscenes.py) · [融合网络](models/detector.py) · [时序融合网络](models/temporal_detector.py) · [分支权重加载](models/pretrained.py) |
+| 模型组装、模态融合和预训练权重 | [公共模型配置](configs/_base_/bevformer_pillars.py) · [融合网络](models/detector.py) · [时序融合网络](models/temporal_detector.py) · [分支权重加载](models/pretrained.py) |
 | 相机和点云 BEV 编码器 | [相机投影与编码](models/encoders/view_transform.py) · [相机时序注意力](models/encoders/temporal_attention.py) · [PointPillars](models/encoders/pillar.py) |
 | 检测、矢量建图和占用任务头 | [TransFusion](models/heads/detection_head.py) · [MapTRv2](models/heads/map_head.py) · [FlashOCC](models/heads/occ_head.py) |
 | 数据集、增强和训练标注 | [数据配置](configs/_base_/nuscenes_data.py) · [nuScenes 帧配对](datasets/nuscenes.py) · [传感器增强](datasets/transforms.py) · [地图标注](datasets/map_data.py) · [占用标注](datasets/occ_data.py) |
@@ -20,7 +20,7 @@
 
 ## 运行
 
-配置采用 MMEngine 纯 Python 写法。在 IDE 中将解释器指向仓库根目录的 `.venv/bin/python`，可从 `type=ResNet`、`type=PillarFeatureNet` 或 `type=SingleFrameBEVFormer` 跳转到实现。预训练配置通过 `with read_base()` 继承。[基础配置](configs/bevformer_pillars_r50_nuscenes.py) · [BEVFormer-tiny 与 Pillar 配置](configs/bevformer_pillars_r50_nuscenes_bevformer_tiny.py)
+配置采用 MMEngine 纯 Python 写法。在 IDE 中将解释器指向仓库根目录的 `.venv/bin/python`，可从 `type=ResNet`、`type=PillarFeatureNet` 或 `type=SingleFrameBEVFormer` 跳转到实现。双尺度模型从基础配置选择任务和权重，单尺度及相机时序模型使用各自的配置。[基础配置](configs/bevformer_pillars_r50_nuscenes.py) · [单尺度配置](configs/bevformer_pillars_r50_nuscenes_single_scale.py) · [时序配置](configs/bevformer_pillars_r50_nuscenes_temporal.py)
 
 `uv` 使用系统 Python 3.12 创建 `.venv`。项目使用 PyTorch 2.7.1（CUDA 12.8）、MMEngine 0.11.0rc3、MMDetection3D 1.4.0 和 MMDetection 3.3.0。MMEngine 的候选版包含 Python 3.12 配置解析修复。MMDetection3D 和 MMDetection 要求 `mmcv<2.2.0`，因此使用 MMCV 2.1.0。[MMEngine 配置修复](https://github.com/open-mmlab/mmengine/pull/1669) · [版本兼容表](https://mmdetection3d.readthedocs.io/en/latest/notes/faq.html)
 
@@ -45,26 +45,21 @@ uv run --locked python "$MMDET3D_ROOT/tools/test.py" "$config" /absolute/path/to
 
 ## 按任务选择模型头
 
-三个头各有独立的 Python 配置。把需要的配置传入 `model`，省略字段或设为 `None` 即关闭该任务。基础配置启用检测和地图，三任务配置另外启用占用预测。三项都关闭时，训练入口直接跳过优化。[检测头](configs/head_transfusion.py) · [地图头](configs/head_maptrv2.py) · [占用头](configs/head_flashocc.py) · [三任务配置](configs/bevformer_pillars_r50_nuscenes_flashocc.py)
+各任务的 `head_*.py` 同时定义模型头和单任务入口，可直接传给 `train.py` 或 `test.py`。它们继承公共模型、网格和 nuScenes 数据配置，默认启用对应任务的模型头、训练标注和评估器。[公共模型配置](configs/_base_/bevformer_pillars.py)
+
+| 任务 | 训练和测试配置 |
+| --- | --- |
+| 目标检测 | [head_transfusion.py](configs/head_transfusion.py) |
+| 矢量建图 | [head_maptrv2.py](configs/head_maptrv2.py) |
+| 语义占用 | [head_flashocc.py](configs/head_flashocc.py) |
 
 ```bash
-config=bevformer_pillars/configs/bevformer_pillars_r50_nuscenes_flashocc.py
+config=bevformer_pillars/configs/head_flashocc.py
 uv run --locked python "$MMDET3D_ROOT/tools/train.py" "$config"
-# 仅训练占用
-uv run --locked python "$MMDET3D_ROOT/tools/train.py" "$config" --cfg-options model.bbox_head=None model.map_head=None
+uv run --locked python "$MMDET3D_ROOT/tools/test.py" "$config" /absolute/path/to/checkpoint.pth
 ```
 
-在派生 Python 配置中可以直接传入头配置，例如仅训练占用时使用以下配置。
-
-```python
-from mmengine.config import read_base
-
-with read_base():
-    from .bevformer_pillars_r50_nuscenes import *
-    from .head_flashocc import flashocc_head
-
-model = dict(model, bbox_head=None, map_head=None, occ_head=flashocc_head)
-```
+基础配置启用检测和地图，加上 `--cfg-options enable_occ=True` 即启用占用。单尺度和时序配置默认启用三个任务，可用 `--cfg-options enable_occ=False` 关闭占用。也可以把相应的模型头设为 `None`，三项都关闭时训练入口直接跳过优化。[基础配置](configs/bevformer_pillars_r50_nuscenes.py)
 
 训练和测试入口使用配置中的 `BEVTaskRunner`。它在解析 Python 继承和命令行覆盖后，按实际启用的头选择标注加载器、采样和评估器。仅做地图或占用时，训练数据可以没有 `instances`，空框帧也可用于监督。程序内使用 `RUNNERS.build(cfg)` 构建相同的训练器。测试和部署的模型前向都只读取传感器，评估器按需读取对应真值。[任务选择实现](engine/task_runner.py)
 
@@ -101,7 +96,7 @@ uv run --locked python "$MMDET3D_ROOT/tools/train.py" "$config" --cfg-options mo
 
 ## FlashOCC 语义占用
 
-占用头默认预测前方 30 m、后方及左右各 10 m。在增强后的自车系中，`model.occ_head.roi_xy=(-10, -10, 30, 10)` 依次指定 `(xmin, ymin, xmax, ymax)`，`output_resolution=0.1` 指定 XY 格宽（米）。共享 BEV 为 `[B, C, X, Y]`，格宽 0.6 m。占用头先裁出覆盖近场的原始特征，再按目标格心双线性采样到 0.1 m，最后运行 FlashOCC 的空间卷积和分类器。裁剪包含插值所需的相邻粗格，并为 `3 × 3` 卷积额外计算一圈细格。单尺度、双尺度和时序配置共用此定义。[占用头配置](configs/head_flashocc.py) · [特征截取与预测](models/heads/occ_head.py)
+占用头默认预测前方 30 m、后方及左右各 10 m。在增强后的自车系中，`model.occ_head.roi_xy=(-10, -10, 30, 10)` 依次指定 `(xmin, ymin, xmax, ymax)`，`output_resolution=0.1` 指定 XY 格宽（米）。在基础配置中用 `enable_occ=True` 启用占用时，可用 `flashocc_head.roi_xy` 和 `flashocc_head.output_resolution` 调整模板。共享 BEV 为 `[B, C, X, Y]`，格宽 0.6 m。占用头先裁出覆盖近场的原始特征，再按目标格心双线性采样到 0.1 m，最后运行 FlashOCC 的空间卷积和分类器。裁剪包含插值所需的相邻粗格，并为 `3 × 3` 卷积额外计算一圈细格。单尺度、双尺度和时序配置共用此定义。[占用头配置](configs/head_flashocc.py) · [特征截取与预测](models/heads/occ_head.py)
 
 近场覆盖 `x ∈ [-10, 30) m`、`y ∈ [-10, 10) m`，首末格心分别为 `(-9.95, -9.95) m`、`(29.95, 9.95) m`。高度区间为 `[-1, 5.4) m`，共 16 层，每层 0.4 m，首末层中心为 −0.8 m 和 5.2 m。分类输出为 `[B, 400, 200, 16, 18]`，单样本 `pred_occ_semantics[x, y, z]` 为 `[400, 200, 16]`。`metainfo["occ_grid_range"]` 记录实际外沿 `(-10, -10, -1, 30, 10, 5.4)`。可用 `model.occ_head.roi_xy=None` 预测整张 BEV，或用 `model.occ_head.output_resolution=None` 按共享 BEV 格距预测。训练入口会将两项设置同步到标签加载器和评估器。[格心和边界计算](geometry/occ_grid.py) · [FlashOCC 原版 2D 头](https://github.com/Yzichen/FlashOCC/blob/master/projects/mmdet3d_plugin/models/dense_heads/bev_occ_head.py#L149-L206)
 
@@ -142,12 +137,20 @@ xy, scores, labels = vectors.points, vectors.scores, vectors.labels
 
 ## 从 BEVFormer 和 PointPillars 检查点初始化
 
-可以将两份完整检测器的 `.pth` 分别交给 `camera_pretrained` 和 `lidar_pretrained`。下面的配置默认加载官方 nuScenes BEVFormer-tiny 和 CenterPoint-Pillar。后者与本项目使用相同的五维点输入和 64 通道 PillarFeatureNet（PFN）。两路加载的参数都参与微调。[可直接训练的 Python 配置](configs/bevformer_pillars_r50_nuscenes_bevformer_tiny.py)
+公共配置的 `pretrained` 预设成对设置相机和点云权重。两种预设都用官方 nuScenes CenterPoint-Pillar 初始化 PFN。`imagenet` 用 torchvision ResNet-50 初始化相机主干，`bevformer_tiny` 用官方 BEVFormer-tiny 初始化相机分支。两路加载的参数都参与微调。[权重配置](configs/_base_/bevformer_pillars.py)
 
 ```bash
-config=bevformer_pillars/configs/bevformer_pillars_r50_nuscenes_bevformer_tiny.py
-uv run --locked python "$MMDET3D_ROOT/tools/train.py" "$config"
+config=bevformer_pillars/configs/bevformer_pillars_r50_nuscenes.py
+uv run --locked python "$MMDET3D_ROOT/tools/train.py" "$config" --cfg-options pretrained=bevformer_tiny
 ```
+
+| 原配置后缀 | 基础配置的启动参数 |
+| --- | --- |
+| `_pretrained.py` | `--cfg-options pretrained=imagenet` |
+| `_bevformer_tiny.py` | `--cfg-options pretrained=bevformer_tiny` |
+| `_flashocc.py` | `--cfg-options pretrained=bevformer_tiny enable_occ=True` |
+
+从原 `_flashocc.py` 实验目录恢复时，传入 `--work-dir ./work_dirs/bevformer_pillars_r50_nuscenes_flashocc`。
 
 | 已核对的官方检查点 | 在默认模型中实际加载的参数及缓冲区 |
 | --- | --- |
@@ -157,24 +160,19 @@ uv run --locked python "$MMDET3D_ROOT/tools/train.py" "$config"
 
 官方 tiny 的 BEV 为 `50 × 50`，本项目为 `184 × 100`，BEV query 和行列位置编码按本项目网格初始化。相机嵌入按本项目的相机顺序初始化。单帧分支跳过原模型的时序注意力。原 FPN 处理单个 C5 特征，本项目 FPN 在多个步长上融合特征，因此自动匹配跳过原 FPN 中同名同形状的卷积。融合层及其后的共享 SECOND、SECONDFPN 和 TransFusionHead 均使用本项目的初始化。[源模型结构](https://github.com/fundamentalvision/BEVFormer/blob/66b65f3a1f58caf0507cb2a971b9c0e7f842376c/projects/configs/bevformer/bevformer_tiny.py) · [参数映射](models/pretrained.py)
 
-MMDetection3D 提供 Circle NMS 和 DCN 检测头两个 nuScenes CenterPoint-Pillar 检查点。两者都用 `PillarFeatureNet → PointPillarsScatter → SECOND`。Scatter 只把柱特征放回网格，没有可训练参数。源 SECOND 从 64 通道柱特征提取三个阶段的特征，本项目的 SECOND 接收融合后的 256 通道特征并使用两个阶段，因此默认只从该检查点迁移 PFN。[官方权重索引](https://github.com/open-mmlab/mmdetection3d/blob/fe25f7a51d36e3702f961e198894580d83c4387b/configs/centerpoint/metafile.yml#L71-L95) · [本项目的点云与融合配置](configs/bevformer_pillars_r50_nuscenes.py)
+MMDetection3D 提供 Circle NMS 和 DCN 检测头两个 nuScenes CenterPoint-Pillar 检查点。两者都用 `PillarFeatureNet → PointPillarsScatter → SECOND`。Scatter 只把柱特征放回网格，没有可训练参数。源 SECOND 从 64 通道柱特征提取三个阶段的特征，本项目的 SECOND 接收融合后的 256 通道特征并使用两个阶段，因此默认只从该检查点迁移 PFN。[官方权重索引](https://github.com/open-mmlab/mmdetection3d/blob/fe25f7a51d36e3702f961e198894580d83c4387b/configs/centerpoint/metafile.yml#L71-L95) · [本项目的点云与融合配置](configs/_base_/bevformer_pillars.py)
 
-| 使用方式 | 在上述训练命令末尾追加 |
-| --- | --- |
-| 仅相机预训练 | `--cfg-options model.lidar_pretrained.checkpoint=None` |
-| 仅点云预训练 | `--cfg-options model.camera_pretrained.checkpoint=None` |
-| 使用本地检测器检查点 | `--cfg-options model.camera_pretrained.checkpoint=/path/to/bevformer_tiny.pth model.lidar_pretrained.checkpoint=/path/to/pointpillars.pth` |
-
-也可以在派生 Python 配置中直接写路径。希望用 ImageNet 权重初始化相机主干时，已有配置会组合 torchvision ResNet-50 和同一份 nuScenes PFN。[ImageNet 与 Pillar 配置](configs/bevformer_pillars_r50_nuscenes_pretrained.py)
+单独选择某一路或使用本地检查点时，直接用 `--cfg-options` 设置 `model.camera_pretrained.checkpoint`、`model.lidar_pretrained.checkpoint` 和 `model.img_backbone.init_cfg=None`。将对应的 `checkpoint` 设为 `None` 可跳过该路加载。也可以在派生 Python 配置中写路径。
 
 ```python
 from mmengine.config import read_base
 
 with read_base():
-    from .bevformer_pillars_r50_nuscenes_bevformer_tiny import *
+    from .bevformer_pillars_r50_nuscenes import *
 
 model = dict(
     model,
+    img_backbone=dict(model['img_backbone'], init_cfg=None),
     camera_pretrained='/path/to/bevformer_tiny.pth',
     lidar_pretrained='/path/to/pointpillars.pth')
 ```
@@ -202,7 +200,9 @@ model = dict(
 
 两路的计算网格都从纵向 −30 m 延伸到 80.4 m，因此纵向 368、横向 200 的柱网格恰好对应 184 × 100 个融合格（x、y）。最后一排覆盖 79.8–80.4 m，格心在 80.1 m。只有 79.8–80 m 接收有效点云，检测框中心和地图折线的前界均为 80 m。占用预测的前界独立配置为 30 m。[网格配置](configs/bev_grid.py) · [柱网格对齐与下采样](models/encoders/pillar.py)
 
-点云预处理配置为 `voxel=False`，增强后的原始点直接进入 `PointToPillars`。同一 XY 格内不同高度的点进入同一根柱，保留各自的 z、强度和时间差。每柱最多取 32 个点，按输入顺序保留，训练与推理每个样本的柱数上限分别为 60,000 和 80,000。传给 PFN 和 scatter 的坐标为 `(batch, 0, iy, ix)`。配置中的 `pts_voxel_encoder` 对应官方 CenterPoint-Pillar 检查点里的 `PillarFeatureNet`。[分柱实现](models/encoders/pillar.py) · [点云分支配置](configs/bevformer_pillars_r50_nuscenes.py)
+修改共享网格时，可在 `bev_grid.py` 中设置 `point_cloud_range`、`bev_resolution` 和 `pillar_size`，也可通过 `--cfg-options bev_resolution=0.5` 等参数覆盖。Runner 在合并覆盖后统一更新模型、标注和评估所用的网格。程序内合并覆盖并直接构建组件时，先调用 `cfg = configure_task_data(cfg)`。[网格推导](geometry/grid.py) · [配置解析](engine/task_runner.py)
+
+点云预处理配置为 `voxel=False`，增强后的原始点直接进入 `PointToPillars`。同一 XY 格内不同高度的点进入同一根柱，保留各自的 z、强度和时间差。每柱最多取 32 个点，按输入顺序保留，训练与推理每个样本的柱数上限分别为 60,000 和 80,000。传给 PFN 和 scatter 的坐标为 `(batch, 0, iy, ix)`。配置中的 `pts_voxel_encoder` 对应官方 CenterPoint-Pillar 检查点里的 `PillarFeatureNet`。[分柱实现](models/encoders/pillar.py) · [点云分支配置](configs/_base_/bevformer_pillars.py)
 
 ### 数据增强和两路对齐
 

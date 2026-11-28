@@ -5,6 +5,8 @@ from mmengine.registry import RUNNERS
 from mmengine.runner import Runner
 
 from ..datasets.nuscenes import NuScenesSensorDataset
+from ..geometry.grid import derive_bev_grid
+from .config import occ_target_from_head, with_pretrained_checkpoints
 
 
 def _component_name(config):
@@ -14,6 +16,86 @@ def _component_name(config):
         if isinstance(component, str)
         else component.__name__
     )
+
+
+def _apply_experiment_options(cfg):
+    # Snapshots store the resulting model so later overrides can use its fields.
+    pretrained = cfg.pop("pretrained", None)
+    if pretrained is not None:
+        checkpoints = cfg.pretrained_checkpoints
+        if not isinstance(pretrained, str) or pretrained not in checkpoints.camera:
+            choices = ", ".join(checkpoints.camera)
+            raise ValueError(f"Unknown pretrained preset {pretrained!r}. Choose {choices}.")
+        cfg.model = with_pretrained_checkpoints(cfg.model, checkpoints.camera[pretrained], checkpoints.lidar)
+
+    enable_occ = cfg.pop("enable_occ", None)
+    if enable_occ is not None and not isinstance(enable_occ, bool):
+        raise ValueError("Set enable_occ to True or False.")
+    if enable_occ is False:
+        cfg.model.occ_head = None
+    elif enable_occ is True and cfg.model.get("occ_head") is None:
+        cfg.model.occ_head = cfg.flashocc_head.copy()
+
+
+def _update_pipeline_grid(pipeline, cfg):
+    for step in pipeline:
+        name = _component_name(step)
+        if name in ("FilterLidarRange", "ObjectRangeFilter", "LoadNuScenesMapVectors", "LoadOcc3D"):
+            step["point_cloud_range"] = cfg.point_cloud_range
+        if name in ("LoadNuScenesMapVectors", "LoadOcc3D"):
+            step.update(bev_grid_range=cfg.bev_grid_range, bev_shape=cfg.bev_shape)
+
+
+def _update_head_grids(cfg):
+    bounds = cfg.point_cloud_range
+    nx, ny = cfg.bev_shape
+    cell_size = cfg.bbox_voxel_size
+    for head in (cfg.get("transfusion_head"), cfg.model.get("bbox_head")):
+        if head is None or _component_name(head) != "AlignedTransFusionHead":
+            continue
+        if head.get("train_cfg") is not None:
+            # TransFusion reverses the first two axes when allocating targets.
+            head.train_cfg.update(point_cloud_range=bounds, grid_size=[ny, nx, 1], voxel_size=cell_size)
+        head.test_cfg.update(grid_size=[nx, ny, 1], pc_range=bounds[:2], voxel_size=cell_size[:2])
+        head.bbox_coder.update(pc_range=bounds[:2], post_center_range=bounds, voxel_size=cell_size[:2])
+    for head in (cfg.get("maptr_head"), cfg.model.get("map_head")):
+        if head is not None and _component_name(head) == "MapTRv2Head":
+            head.update(point_cloud_range=bounds, bev_grid_range=cfg.bev_grid_range)
+    for head in (cfg.get("flashocc_head"), cfg.model.get("occ_head")):
+        if head is not None and _component_name(head) == "FlashOCCHead2D":
+            head.update(bev_grid_range=cfg.bev_grid_range, bev_shape=cfg.bev_shape)
+
+
+def _resolve_bev_grid(cfg):
+    previous = cfg.get("resolved_bev_grid_inputs")
+    if previous is None:
+        return False  # Older snapshots already carry their resolved geometry.
+    current = (tuple(cfg.point_cloud_range), cfg.bev_resolution, tuple(cfg.pillar_size))
+    if current == previous:
+        return False  # Preserve explicit overrides of individual model or data fields.
+
+    for name, value in derive_bev_grid(*current).items():
+        cfg[name] = value
+    cfg.resolved_bev_grid_inputs = current
+
+    model = cfg.model
+    model.view_transform.update(point_cloud_range=cfg.bev_grid_range, bev_shape=cfg.bev_shape)
+    model.pillar_layer.update(
+        pillar_size=cfg.pillar_size,
+        point_cloud_range=cfg.pillar_grid_range,
+        valid_range=cfg.point_cloud_range,
+    )
+    model.pts_voxel_encoder.update(point_cloud_range=cfg.pillar_grid_range, voxel_size=cfg.voxel_size)
+    model.pts_middle_encoder["output_shape"] = cfg.grid_size[1::-1]
+    _update_head_grids(cfg)
+
+    for name in ("train_pipeline", "test_pipeline"):
+        _update_pipeline_grid(cfg.get(name, ()), cfg)
+    if cfg.get("occ_target") is not None:
+        _update_pipeline_grid([cfg.occ_target], cfg)
+        if cfg.get("occ_evaluator") is not None:
+            cfg.occ_evaluator["target"] = cfg.occ_target
+    return True
 
 
 def _training_pipeline(pipeline, *, boxes, occ_target):
@@ -37,8 +119,10 @@ def _training_pipeline(pipeline, *, boxes, occ_target):
 
 
 def configure_task_data(cfg):
-    """Resolve supervision and evaluators after inheritance and CLI overrides."""
+    """Resolve shared geometry, supervision and evaluators for the final config."""
     cfg = deepcopy(cfg)
+    _apply_experiment_options(cfg)
+    grid_changed = _resolve_bev_grid(cfg)
     boxes = cfg.model.get("bbox_head") is not None
     vectors = cfg.model.get("map_head") is not None
     occ = cfg.model.get("occ_head")
@@ -59,14 +143,7 @@ def configure_task_data(cfg):
     if occ is None:
         disabled.update(("LoadOcc3D", "Occ3DMetric"))
     else:
-        occ_target = deepcopy(cfg.occ_target)
-        occ_target.update(
-            num_z=occ.get("num_z", 16),
-            roi_xy=occ.get("roi_xy"),
-            output_resolution=occ.get("output_resolution"),
-            bev_shape=cfg.model.view_transform.bev_shape,
-            bev_grid_range=cfg.model.view_transform.point_cloud_range,
-        )
+        occ_target = occ_target_from_head(cfg.occ_target, occ, cfg.model.view_transform)
         cfg.occ_target = occ_target
         if cfg.get("occ_evaluator") is not None:
             cfg.occ_evaluator["target"] = occ_target
@@ -104,6 +181,8 @@ def configure_task_data(cfg):
         pipeline = [
             step for step in dataset.pipeline if _component_name(step) not in disabled
         ]
+        if grid_changed:
+            _update_pipeline_grid(pipeline, cfg)
         if split == "train":
             pipeline = _training_pipeline(pipeline, boxes=boxes, occ_target=occ_target)
             cfg.train_pipeline = pipeline
@@ -115,6 +194,10 @@ def configure_task_data(cfg):
             # The occupancy evaluator uses the final head ROI and class count.
             excluded_metrics = disabled | {"Occ3DMetric"}
             metrics = [m for m in metrics if _component_name(m) not in excluded_metrics]
+            if grid_changed:
+                for metric in metrics:
+                    if _component_name(metric) == "VectorMapMetric":
+                        metric["point_cloud_range"] = cfg.point_cloud_range
             if occ is not None:
                 metrics.append(deepcopy(cfg.occ_evaluator))
             cfg[f"{split}_evaluator"] = metrics

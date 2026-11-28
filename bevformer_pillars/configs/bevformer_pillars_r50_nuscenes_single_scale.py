@@ -1,23 +1,41 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-from copy import deepcopy
-
+from mmengine.config import read_base
 from torch.nn import Identity
 
-from mmengine.config import read_base
-
 with read_base():
-    from .bevformer_pillars_r50_nuscenes_flashocc import *  # noqa: F401,F403
+    from ..engine.config import (
+        occ_target_from_head,
+        task_heads_with_channels,
+        with_cbgs_dataset,
+        with_pretrained_checkpoints,
+    )
+    from .bevformer_pillars_r50_nuscenes import *  # noqa: F401,F403
 
-model = deepcopy(model)  # noqa: F405
 bev_channels = model["fusion_layer"]["out_channels"]
-# SECOND starts each stage with a 3x3 convolution. One extra layer gives two.
-model["pts_backbone"].update(
-    out_channels=[bev_channels], layer_strides=[1], layer_nums=[1]
+flashocc_head = dict(flashocc_head, in_channels=bev_channels)
+model = with_pretrained_checkpoints(
+    model, pretrained_checkpoints["camera"]["bevformer_tiny"], pretrained_checkpoints["lidar"]
 )
-model["pts_neck"] = dict(type=Identity)
-for head_name in ("bbox_head", "map_head", "occ_head"):
-    if model.get(head_name) is not None:
-        model[head_name]["in_channels"] = bev_channels
-del head_name
+model = dict(
+    model,
+    pts_backbone=dict(
+        model["pts_backbone"],
+        out_channels=[bev_channels],
+        layer_strides=[1],
+        layer_nums=[1],  # one extra convolution after the stage's first layer
+    ),
+    pts_neck=dict(type=Identity),
+    occ_head=flashocc_head,
+)
+model = dict(model, **task_heads_with_channels(model, bev_channels))
+
+# Standalone dataset tools also use the enabled occupancy target.
+occ_target = occ_target_from_head(occ_target, model["occ_head"], model["view_transform"])
+occ_evaluator = dict(occ_evaluator, target=occ_target)
+train_pipeline = [*train_pipeline[:-1], occ_target, train_pipeline[-1]]
+train_dataloader = with_cbgs_dataset(train_dataloader, pipeline=train_pipeline)
+val_evaluator = [*val_evaluator, occ_evaluator]
+test_evaluator = val_evaluator
 
 work_dir = "./work_dirs/bevformer_pillars_r50_nuscenes_single_scale"
+del occ_target_from_head, task_heads_with_channels, with_cbgs_dataset, with_pretrained_checkpoints

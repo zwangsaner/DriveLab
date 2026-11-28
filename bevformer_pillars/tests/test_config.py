@@ -2,24 +2,22 @@
 from itertools import product
 
 import pytest
-
-from mmdet3d.registry import TRANSFORMS
 from mmengine.config import Config
 from projects.bevformer_pillars import PointToPillars, SingleFrameBEVFormer
 from projects.bevformer_pillars.datasets.occ_data import LoadOcc3D
 from projects.bevformer_pillars.engine.task_runner import configure_task_data
-from projects.bevformer_pillars.tests.helpers import BASE_CONFIG, OCC_CONFIG
+from projects.bevformer_pillars.tests.helpers import BASE_CONFIG, SINGLE_SCALE_CONFIG
+
+from mmdet3d.registry import TRANSFORMS
 
 
 def test_python_config_inheritance_and_dump(tmp_path, monkeypatch):
     monkeypatch.setenv("NUSCENES_ROOT", str(tmp_path))
     base = Config.fromfile(BASE_CONFIG)
-    pretrained = Config.fromfile(
-        BASE_CONFIG.with_name("bevformer_pillars_r50_nuscenes_pretrained.py")
-    )
-    detectors = Config.fromfile(
-        BASE_CONFIG.with_name("bevformer_pillars_r50_nuscenes_bevformer_tiny.py")
-    )
+    pretrained = Config.fromfile(BASE_CONFIG)
+    pretrained.merge_from_dict(dict(pretrained="imagenet"))
+    pretrained = configure_task_data(pretrained)
+    detectors = Config.fromfile(SINGLE_SCALE_CONFIG)
     assert base.model.view_transform.type is SingleFrameBEVFormer
     assert base.model.pillar_layer.type is PointToPillars
     assert detectors.model.data_preprocessor.voxel is False
@@ -58,20 +56,21 @@ def test_python_config_inheritance_and_dump(tmp_path, monkeypatch):
             assert stage.voxel_size[:2] == [0.6, 0.6]
             assert stage.out_size_factor == 1
     assert restored.model.camera_pretrained.checkpoint is None
+    assert configure_task_data(restored).model.camera_pretrained.checkpoint is None
     assigner = restored.model.bbox_head.train_cfg.assigner
     assert assigner.type == "HungarianAssigner3D"
     assert restored.optim_wrapper.type == "OptimWrapper"
 
 
 @pytest.mark.parametrize("boxes,vectors,occ", list(product((False, True), repeat=3)))
-def test_config_selects_only_enabled_targets_and_metrics(boxes, vectors, occ, tmp_path):
-    cfg = Config.fromfile(OCC_CONFIG)
+def test_config_selects_only_enabled_targets_and_metrics(boxes, vectors, occ, tmp_path, occ_cfg):
+    cfg = occ_cfg
     if not boxes:
         cfg.model.pop("bbox_head")
     if not vectors:
         cfg.model.map_head = None
     if not occ:
-        cfg.merge_from_dict({"model.occ_head": None})
+        cfg.merge_from_dict({"enable_occ": False})
     active = configure_task_data(cfg)
     snapshot = tmp_path / "tasks.py"
     active.dump(snapshot)
@@ -104,8 +103,8 @@ def test_config_selects_only_enabled_targets_and_metrics(boxes, vectors, occ, tm
         ((-10, -10, 30, 10), None, (67, 34, 16)),
     ],
 )
-def test_occupancy_roi_config_drives_training_and_evaluation(roi_xy, resolution, shape):
-    cfg = Config.fromfile(OCC_CONFIG)
+def test_occupancy_roi_config_drives_training_and_evaluation(roi_xy, resolution, shape, occ_cfg):
+    cfg = occ_cfg
     assert (
         cfg.occ_target.output_resolution == cfg.model.occ_head.output_resolution == 0.1
     )
@@ -135,10 +134,92 @@ def test_occupancy_roi_config_drives_training_and_evaluation(roi_xy, resolution,
         )
 
 
-def test_no_heads_skip_training_before_dataset_access(tmp_path):
+@pytest.mark.parametrize(
+    "filename, head, transform, metric",
+    [
+        ("head_transfusion.py", "bbox_head", "LoadAnnotations3D", "EgoNuScenesMetric"),
+        ("head_maptrv2.py", "map_head", "LoadNuScenesMapVectors", "VectorMapMetric"),
+        ("head_flashocc.py", "occ_head", "LoadOcc3D", "Occ3DMetric"),
+    ],
+)
+def test_single_task_config(filename, head, transform, metric):
+    cfg = Config.fromfile(BASE_CONFIG.with_name(filename))
+    active = configure_task_data(cfg)
+    heads = {name for name in ("bbox_head", "map_head", "occ_head") if active.model.get(name) is not None}
+    assert heads == {head}
+    dataset = active.train_dataloader.dataset
+    pipeline = dataset.get("dataset", dataset).pipeline
+    labels = {step.type.__name__ for step in pipeline}
+    assert labels & {"LoadAnnotations3D", "LoadNuScenesMapVectors", "LoadOcc3D"} == {transform}
+    for evaluator in (active.val_evaluator, active.test_evaluator):
+        assert [item.type.__name__ for item in evaluator] == [metric]
+
+
+def test_enable_occ_uses_overridden_head_template():
+    cfg = Config.fromfile(BASE_CONFIG)
+    cfg.merge_from_dict(
+        {
+            "enable_occ": True,
+            "flashocc_head.roi_xy": (-6, -6, 6, 6),
+            "flashocc_head.output_resolution": 0.2,
+        }
+    )
+
+    active = configure_task_data(cfg)
+    assert cfg.model.occ_head is None
+    assert active.model.occ_head.in_channels == 512
+    assert active.model.occ_head.roi_xy == (-6, -6, 6, 6)
+    assert active.model.occ_head.output_resolution == 0.2
+    target = TRANSFORMS.build(active.val_evaluator[-1].target)
+    assert target.shape == (60, 60, 16)
+
+
+def test_grid_overrides_drive_model_and_data(tmp_path, occ_cfg):
+    cfg = occ_cfg
+    valid_range = [-12.0, -12.0, -1.2, 30.1, 12.0, 4.8]
+    grid_range = [-12.0, -12.0, -1.2, 31.0, 12.0, 4.8]
+    cfg.merge_from_dict(dict(point_cloud_range=valid_range, bev_resolution=0.5, pillar_size=[0.25, 0.2]))
+
+    active = configure_task_data(cfg)
+    model = active.model
+    assert cfg.model.view_transform.bev_shape == [184, 100]
+    assert model.view_transform.bev_shape == [86, 48]
+    assert model.view_transform.point_cloud_range == grid_range
+    assert model.pts_middle_encoder.output_shape == [120, 172]
+    assert model.pts_voxel_encoder.voxel_size == [0.25, 0.2, 6.0]
+    assert model.pillar_layer.valid_range == valid_range
+    assert model.pillar_layer.point_cloud_range == grid_range
+    assert model.bbox_head.train_cfg.grid_size == [48, 86, 1]
+    assert model.bbox_head.test_cfg.grid_size == [86, 48, 1]
+    assert model.bbox_head.bbox_coder.voxel_size == [0.5, 0.5]
+    assert model.bbox_head.bbox_coder.post_center_range == valid_range
+    assert model.map_head.bev_grid_range == grid_range
+    assert model.occ_head.bev_shape == [86, 48]
+
+    train = active.train_dataloader.dataset.dataset.pipeline
+    steps = {step.type.__name__: step for step in train}
+    assert steps["FilterLidarRange"].point_cloud_range == valid_range
+    for name in ("LoadNuScenesMapVectors", "LoadOcc3D"):
+        assert steps[name].point_cloud_range == valid_range
+        assert steps[name].bev_grid_range == grid_range
+        assert steps[name].bev_shape == [86, 48]
+    for split in ("val", "test"):
+        pipeline = active[f"{split}_dataloader"].dataset.pipeline
+        point_filter = next(step for step in pipeline if step.type.__name__ == "FilterLidarRange")
+        assert point_filter.point_cloud_range == valid_range
+        metrics = {metric.type.__name__: metric for metric in active[f"{split}_evaluator"]}
+        assert metrics["VectorMapMetric"].point_cloud_range == valid_range
+        assert metrics["Occ3DMetric"].target.to_dict() == steps["LoadOcc3D"].to_dict()
+
+    path = tmp_path / "resolved.py"
+    active.dump(path)
+    assert configure_task_data(Config.fromfile(path)).to_dict() == active.to_dict()
+
+
+def test_no_heads_skip_training_before_dataset_access(tmp_path, occ_cfg):
     from mmengine.registry import RUNNERS
 
-    cfg = Config.fromfile(OCC_CONFIG)
+    cfg = occ_cfg
     cfg.model.pop("bbox_head")
     cfg.model.pop("map_head")
     cfg.model.pop("occ_head")

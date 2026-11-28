@@ -1,36 +1,22 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from mmdet.models.losses import FocalLoss, GaussianFocalLoss, L1Loss
 from mmdet.models.task_modules.assigners import FocalLossCost
-from projects.BEVFusion.bevfusion.transformer import TransformerDecoderLayer
-from projects.BEVFusion.bevfusion.utils import (
-    BBoxBEVL1Cost,
-    HungarianAssigner3D,
-    IoU3DCost,
-)
-from torch.nn import LayerNorm, ReLU
-
-from mmdet3d.structures.ops import BboxOverlaps3D
 from mmengine.config import read_base
 from projects.bevformer_pillars.models.heads.detection_head import (
     AlignedTransFusionBBoxCoder,
     AlignedTransFusionHead,
 )
+from projects.BEVFusion.bevfusion.transformer import TransformerDecoderLayer
+from projects.BEVFusion.bevfusion.utils import (
+    BBoxBEVL1Cost,
+    IoU3DCost,
+)
+from torch.nn import LayerNorm, ReLU
+
+from mmdet3d.structures.ops import BboxOverlaps3D
 
 with read_base():
-    from .bev_grid import (
-        bbox_voxel_size,
-        bev_shape,
-        class_names,
-        out_size_factor,
-        point_cloud_range,
-    )
-
-
-def _registry_name(cls):
-    # A dumped config also needs the short name. MMEngine's lazy import
-    # objects stringify to the imported symbol while parsing the source file.
-    return cls.__name__ if isinstance(cls, type) else str(cls)
-
+    from ._base_.bevformer_pillars import *  # noqa: F401,F403
 
 transfusion_head = dict(
     type=AlignedTransFusionHead,
@@ -70,7 +56,7 @@ transfusion_head = dict(
         code_weights=[1.0] * 8 + [0.2, 0.2],
         assigner=dict(
             # TransFusionHead selects its loss path by the class name.
-            type=_registry_name(HungarianAssigner3D),
+            type="HungarianAssigner3D",
             iou_calculator=dict(type=BboxOverlaps3D, coordinate="lidar"),
             cls_cost=dict(type=FocalLossCost, gamma=2.0, alpha=0.25, weight=0.15),
             reg_cost=dict(type=BBoxBEVL1Cost, weight=0.25),
@@ -106,4 +92,5 @@ transfusion_head = dict(
     loss_bbox=dict(type=L1Loss, reduction="mean", loss_weight=0.25),
 )
 
-del _registry_name
+model = dict(model, bbox_head=transfusion_head)  # noqa: F405
+work_dir = "./work_dirs/bevformer_pillars_r50_nuscenes_detection"

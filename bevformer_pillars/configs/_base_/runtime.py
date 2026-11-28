@@ -1,7 +1,4 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-from torch.optim import AdamW
-
-from mmdet3d.visualization import Det3DLocalVisualizer
 from mmengine.hooks import (
     CheckpointHook,
     DistSamplerSeedHook,
@@ -9,17 +6,13 @@ from mmengine.hooks import (
     LoggerHook,
     ParamSchedulerHook,
 )
-from mmengine.optim import CosineAnnealingLR, LinearLR, OptimWrapper
+from mmengine.optim import CosineAnnealingLR, LinearLR
 from mmengine.runner import EpochBasedTrainLoop, LogProcessor, TestLoop, ValLoop
 from mmengine.visualization import LocalVisBackend
 from projects.bevformer_pillars.engine.task_runner import BEVTaskRunner
+from torch.optim import AdamW
 
-
-def _registry_name(cls):
-    # A dumped config also needs the short name. MMEngine's lazy import
-    # objects stringify to the imported symbol while parsing the source file.
-    return cls.__name__ if isinstance(cls, type) else str(cls)
-
+from mmdet3d.visualization import Det3DLocalVisualizer
 
 # The upstream head also builds registry components internally in this scope.
 default_scope = "mmdet3d"
@@ -30,7 +23,7 @@ val_cfg = dict(type=ValLoop)
 test_cfg = dict(type=TestLoop)
 optim_wrapper = dict(
     # MMDetection3D's train.py checks this name when handling --amp.
-    type=_registry_name(OptimWrapper),
+    type="OptimWrapper",
     optimizer=dict(type=AdamW, lr=1e-4, weight_decay=0.01),
     clip_grad=dict(max_norm=35, norm_type=2),
 )
@@ -74,4 +67,3 @@ log_processor = dict(type=LogProcessor, window_size=50, by_epoch=True)
 log_level = "INFO"
 load_from = None
 resume = False
-del _registry_name

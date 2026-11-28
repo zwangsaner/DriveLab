@@ -3,7 +3,7 @@ from mmengine.config import read_base
 from projects.bevformer_pillars.models.heads.occ_head import FlashOCCHead2D
 
 with read_base():
-    from .bev_grid import bev_grid_range, bev_shape
+    from ._base_.bevformer_pillars import *  # noqa: F401,F403
 
 flashocc_head = dict(
     type=FlashOCCHead2D,
@@ -18,3 +18,6 @@ flashocc_head = dict(
     # Key ego +x is forward and +y is left.
     roi_xy=(-10.0, -10.0, 30.0, 10.0),
 )
+
+model = dict(model, occ_head=flashocc_head)  # noqa: F405
+work_dir = "./work_dirs/bevformer_pillars_r50_nuscenes_occupancy"

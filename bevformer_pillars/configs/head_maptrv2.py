@@ -3,7 +3,7 @@ from mmengine.config import read_base
 from projects.bevformer_pillars.models.heads.map_head import MapTRv2Head
 
 with read_base():
-    from .bev_grid import bev_grid_range, map_classes, map_num_points, point_cloud_range
+    from ._base_.bevformer_pillars import *  # noqa: F401,F403
 
 maptr_head = dict(
     type=MapTRv2Head,
@@ -20,3 +20,6 @@ maptr_head = dict(
     num_layers=3,
     bev_seg_weight=1.0,
 )
+
+model = dict(model, map_head=maptr_head)  # noqa: F405
+work_dir = "./work_dirs/bevformer_pillars_r50_nuscenes_map"
