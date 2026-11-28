@@ -1,0 +1,198 @@
+# Copyright (c) OpenMMLab. All rights reserved.
+from os import getenv
+
+from projects.BEVFusion.bevfusion.transforms_3d import BEVFusionGlobalRotScaleTrans
+
+from mmdet3d.datasets import CBGSDataset, NuScenesDataset
+from mmdet3d.datasets.transforms import (
+    LoadAnnotations3D,
+    LoadPointsFromFile,
+    ObjectNameFilter,
+    PointShuffle,
+)
+from mmengine.config import read_base
+from mmengine.dataset import DefaultSampler
+from projects.bevformer_pillars.datasets.map_data import (
+    LoadNuScenesMapVectors,
+    PackMapDetInputs,
+)
+from projects.bevformer_pillars.datasets.occ_data import LoadOcc3D
+from projects.bevformer_pillars.datasets.transforms import (
+    FilterLidarRange,
+    LoadAlignedLidarSweeps,
+    LoadCroppedMultiViewImages,
+    RandomLateralFlip,
+    RandomPointThinning,
+    ToKeyEgo,
+)
+from projects.bevformer_pillars.evaluation.detection_metric import EgoNuScenesMetric
+from projects.bevformer_pillars.evaluation.map_metric import VectorMapMetric
+from projects.bevformer_pillars.evaluation.occ_metric import Occ3DMetric
+
+with read_base():
+    from ..bev_grid import (
+        bev_grid_range,
+        bev_shape,
+        cameras,
+        class_names,
+        map_num_points,
+        point_cloud_range,
+    )
+
+data_root = getenv("NUSCENES_ROOT", "data/nuscenes")
+nuscenes_version = getenv("NUSCENES_VERSION", "v1.0-trainval")
+occ_target = dict(
+    type=LoadOcc3D,
+    data_root=data_root,
+    occ_root=getenv("OCC3D_ROOT"),
+    bev_grid_range=bev_grid_range,
+    bev_shape=bev_shape,
+    point_cloud_range=point_cloud_range,
+    mask_key="mask_camera",
+)
+occ_evaluator = dict(type=Occ3DMetric, target=occ_target)
+data_prefix = dict(
+    pts="samples/LIDAR_TOP",
+    sweeps="sweeps/LIDAR_TOP",
+    **{cam: "samples/" + cam for cam in cameras},
+)
+meta_keys = (
+    "box_type_3d",
+    "sample_idx",
+    "lidar_path",
+    "img_path",
+    "img_shape",
+    "num_views",
+    "view_shapes",
+    "lidar2img",
+    "img_aug_matrix",
+    "lidar_aug_matrix",
+    "token",
+    "timestamp",
+    "ego2global",
+    "lidar2ego",
+    "bev_frame",
+    "bev_reference_sensor",
+    "bev2ego",
+    "ego2img",
+    "map_location",
+    "occ_path",
+    "occ_gt_path",
+    "scene_name",
+)
+load_images = dict(
+    type=LoadCroppedMultiViewImages,
+    cameras=cameras,
+    resize_size=(800, 450),  # width, height
+    crop_size=(768, 448),
+    keep_bottom=True,
+)
+load_points = [
+    dict(type=LoadPointsFromFile, coord_type="LIDAR", load_dim=5, use_dim=5),
+    dict(
+        type=LoadAlignedLidarSweeps,
+        sweeps_num=9,
+        load_dim=5,
+        use_dim=5,
+        pad_empty_sweeps=True,
+        remove_close=True,
+    ),
+]
+to_key_ego = dict(type=ToKeyEgo)
+train_pipeline = [
+    dict(
+        load_images,
+        flip_prob=0.5,
+        color_jitter=(0.15, 0.15, 0.10),
+    ),
+    *load_points,
+    dict(type=LoadAnnotations3D, with_bbox_3d=True, with_label_3d=True),
+    to_key_ego,
+    dict(
+        type=BEVFusionGlobalRotScaleTrans,
+        rot_range=[-0.7854, 0.7854],
+        scale_ratio_range=[0.9, 1.1],
+        translation_std=[0.5, 0.5, 0.0],
+    ),
+    dict(type=RandomLateralFlip, prob=0.5),
+    dict(type=FilterLidarRange, point_cloud_range=point_cloud_range),
+    dict(type=ObjectNameFilter, classes=class_names),
+    dict(type=RandomPointThinning, max_drop=0.10),
+    dict(type=PointShuffle),
+    dict(
+        type=LoadNuScenesMapVectors,
+        data_root=data_root,
+        version=nuscenes_version,
+        point_cloud_range=point_cloud_range,
+        bev_grid_range=bev_grid_range,
+        bev_shape=bev_shape,
+        num_points=map_num_points,
+    ),
+    dict(
+        type=PackMapDetInputs,
+        keys=["points", "img", "gt_bboxes_3d", "gt_labels_3d"],
+        meta_keys=meta_keys,
+    ),
+]
+test_pipeline = [
+    load_images,
+    load_points[0],
+    dict(load_points[1], test_mode=True),
+    to_key_ego,
+    dict(type=FilterLidarRange, point_cloud_range=point_cloud_range),
+    dict(type=PackMapDetInputs, keys=["points", "img"], meta_keys=meta_keys),
+]
+
+dataset = dict(
+    type=NuScenesDataset,
+    data_root=data_root,
+    data_prefix=data_prefix,
+    metainfo=dict(classes=class_names),
+    box_type_3d="LiDAR",
+    modality=dict(use_lidar=True, use_camera=True),
+)
+train_dataloader = dict(
+    batch_size=1,
+    num_workers=4,
+    persistent_workers=True,
+    sampler=dict(type=DefaultSampler, shuffle=True),
+    dataset=dict(
+        type=CBGSDataset,
+        dataset=dict(
+            **dataset,
+            ann_file="nuscenes_infos_train.pkl",
+            use_valid_flag=True,
+            pipeline=train_pipeline,
+        ),
+    ),
+)
+val_dataloader = dict(
+    batch_size=1,
+    num_workers=4,
+    persistent_workers=True,
+    drop_last=False,
+    sampler=dict(type=DefaultSampler, shuffle=False),
+    dataset=dict(
+        **dataset,
+        ann_file="nuscenes_infos_val.pkl",
+        test_mode=True,
+        pipeline=test_pipeline,
+    ),
+)
+test_dataloader = val_dataloader
+val_evaluator = [
+    dict(
+        type=EgoNuScenesMetric,
+        data_root=data_root,
+        ann_file=data_root + "/nuscenes_infos_val.pkl",
+        metric="bbox",
+    ),
+    dict(
+        type=VectorMapMetric,
+        data_root=data_root,
+        version=nuscenes_version,
+        point_cloud_range=point_cloud_range,
+        num_points=map_num_points,
+    ),
+]
+test_evaluator = val_evaluator

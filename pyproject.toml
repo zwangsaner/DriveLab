@@ -1,0 +1,58 @@
+[project]
+name = "adtask"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "mmcv==2.1.0",
+    "mmdet==3.3.0",
+    "mmdet3d==1.4.0",
+    "mmengine==0.11.0rc3",
+    "numpy<2",
+    "opencv-python",
+    "pillow>=9.1",
+    "scipy",
+    "setuptools<81", # OpenMMLab dependencies still use pkg_resources.
+    "shapely",
+    "torch==2.7.1+cu128",
+    "torchvision==0.22.1+cu128",
+]
+
+[dependency-groups]
+dev = ["ninja", "pytest"]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+no-binary-package = ["mmcv"]
+# MMEngine's lazy config parser recognizes the distribution's standard library path.
+python-preference = "only-system"
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu128" }
+torchvision = { index = "pytorch-cu128" }
+
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+# MMCV 2.1.0 produces its dependency metadata via setup.py.
+[[tool.uv.dependency-metadata]]
+name = "mmcv"
+version = "2.1.0"
+requires-dist = [
+    "addict",
+    "mmengine>=0.3.0",
+    "numpy",
+    "opencv-python>=3",
+    "packaging",
+    "pillow",
+    "pyyaml",
+    "yapf",
+]
+
+[tool.uv.extra-build-dependencies]
+mmcv = [{ requirement = "torch", match-runtime = true }, "setuptools<81", "ninja"]
+
+[tool.uv.extra-build-variables]
+mmcv = { MMCV_WITH_OPS = "1", FORCE_CUDA = "1", TORCH_CUDA_ARCH_LIST = "8.9" }
