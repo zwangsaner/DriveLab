@@ -45,7 +45,7 @@ uv run --locked python "$MMDET3D_ROOT/tools/test.py" "$config" /absolute/path/to
 
 ## 按任务选择模型头
 
-各任务的 `head_*.py` 同时定义模型头和单任务入口，可直接传给 `train.py` 或 `test.py`。它们继承公共模型、网格和 nuScenes 数据配置，默认启用对应任务的模型头、训练标注和评估器。[公共模型配置](configs/_base_/bevformer_pillars.py)
+各任务的 `head_*.py` 可直接传给 `train.py` 或 `test.py`。文件中写明默认启用的模型头、训练数据管线、数据集和评估器，公共模型、网格和 nuScenes 数据参数通过继承复用。[公共模型配置](configs/_base_/bevformer_pillars.py) · [数据参数](configs/_base_/nuscenes_data.py)
 
 | 任务 | 训练和测试配置 |
 | --- | --- |
@@ -63,7 +63,7 @@ uv run --locked python "$MMDET3D_ROOT/tools/test.py" "$config" /absolute/path/to
 
 训练和测试入口使用配置中的 `BEVTaskRunner`。它在解析 Python 继承和命令行覆盖后，按实际启用的头选择标注加载器、采样和评估器。仅做地图或占用时，训练数据可以没有 `instances`，空框帧也可用于监督。程序内使用 `RUNNERS.build(cfg)` 构建相同的训练器。测试和部署的模型前向都只读取传感器，评估器按需读取对应真值。[任务选择实现](engine/task_runner.py)
 
-检测与地图或占用联合训练时，CBGS 按增强前的检测类别抽样。已抽中的帧如果因增强和范围裁剪变成空框，默认保留该帧。检测头计算背景分类和热力图损失，框回归权重为零，地图和占用继续使用各自的真值。显式设置数据集的 `filter_empty_gt=True` 可启用空框过滤。[样本筛选](engine/task_runner.py) · [空框检测目标](models/heads/detection_head.py)
+检测与地图或占用联合训练时，CBGS 按增强前的检测类别抽样。联合配置设 `filter_empty_gt=False`，增强和裁剪后变成空框的帧仍会保留。检测头计算背景分类和热力图损失，框回归权重为零，地图和占用继续使用各自的真值。检测单任务配置通过 `filter_empty_gt=True` 过滤空框。通过命令行切换任务时，可以同时覆盖这一字段调整空框策略。[联合数据配置](configs/_base_/nuscenes_data.py) · [检测单任务配置](configs/head_transfusion.py) · [空框检测目标](models/heads/detection_head.py)
 
 ## BEVFormer 相机时序版本
 
@@ -93,6 +93,46 @@ uv run --locked python "$MMDET3D_ROOT/tools/train.py" "$config"
 # 仅训练检测与地图
 uv run --locked python "$MMDET3D_ROOT/tools/train.py" "$config" --cfg-options model.occ_head=None
 ```
+
+## PanoBench-nuScenes 0.2 m 联合训练
+
+[联合配置](configs/bevformer_pillars_r50_panobench_nuscenes_02m.py) 通过样本 token 读取 PanoBench 的 `vs_0.2/<scene>/<sample-token>.npz`，同时使用 nuScenes 的 3D 框和矢量地图监督。检测和建图需要原始 nuScenes 数据、MMDetection3D v2 的训练与验证 infos，以及 `maps/expansion`。占用将稀疏标注解为 17 类，`valid_mask` 外的体素忽略，有效区域中未被占据的体素标为自由空间（类 0）。[PanoBench 数据说明](https://github.com/fengyi233/PanoBench/blob/main/docs/DATA.md#panobench-nuscenes)
+
+在仓库根目录执行以下命令。解包后将 `PANOBENCH_OCC_ROOT` 指向包含 `scene-*` 的 `vs_0.2` 目录。
+
+```bash
+hf download fengyi233/PanoBench --repo-type dataset --local-dir downloads \
+  panobench/canonical_occ/panobench_nuscenes/vs_0.2.tar
+tar -xf downloads/panobench/canonical_occ/panobench_nuscenes/vs_0.2.tar
+
+export MMDET3D_ROOT="$PWD/.deps/mmdetection3d"
+export NUSCENES_ROOT=/absolute/path/to/nuscenes
+export PANOBENCH_OCC_ROOT="$PWD/data/canonical_occ/panobench_nuscenes/vs_0.2"
+
+config=bevformer_pillars/configs/bevformer_pillars_r50_panobench_nuscenes_02m.py
+uv run --locked python "$MMDET3D_ROOT/tools/train.py" "$config" --amp
+```
+
+训练每卡读取 4 个样本，每 5 个 batch 更新一次参数，单卡等效 batch 为 20。
+
+默认在 `x ∈ [-10, 30) m`、`y ∈ [-10, 10) m`、`z ∈ [-2, 4.4) m` 内按 0.2 米体素训练占用，输出 XYZ 形状为 `200 × 100 × 32`。`occ/mIoU` 在同一近场网格的有效体素上统计，占用分支输出逐体素语义类别。[体素定义](https://github.com/fengyi233/PanoBench/blob/main/utils/labels.py) · [联合训练配置](configs/bevformer_pillars_r50_panobench_nuscenes_02m.py)
+
+### Trackio 曲线与 3D 对照
+
+Trackio 从 MMEngine 的 `scalars.json` 读取历史和新增记录。训练曲线显示三个任务各自参与优化的损失之和。验证曲线显示检测 NDS、地图 mAP 和占用 mIoU。学习率、梯度范数、吞吐量和峰值显存用于诊断训练。逐层损失和逐类指标可在 MMEngine 原日志查看。[Trackio 面板](https://huggingface.co/docs/trackio/launch)
+
+将 `run_dir` 和 `timestamp` 设为训练输出目录和运行时间戳。分别运行日志读取器和本地面板。多卡训练的 `--batch-size` 填各卡实际 batch 之和。用 `--iters-per-epoch` 可以把按 epoch 编号的验证点对到对应训练迭代。
+
+```bash
+tracker=bevformer_pillars/tools/track_training.py
+uv run --script "$tracker" metrics "$run_dir/$timestamp/vis_data/scalars.json" \
+  --name "$timestamp" --batch-size 4 --accumulation 5 --follow \
+  --preview-config "$run_dir/bevformer_pillars_r50_panobench_nuscenes_02m.py"
+
+uv run --script "$tracker" show
+```
+
+提供 `--preview-config` 后，每次验证完成时会从对应的 epoch 检查点在 CPU 上渲染固定验证帧。Trackio 的 Media 页提供可旋转的真值和预测 3D 场景，分别叠加 LiDAR、3D 框、车身平面上的地图折线及原生高度上的 0.2 米语义体素外表面。两份场景共用官方有效掩码。[渲染工具](tools/render_panobench.py) · [Trackio 3D 媒体](https://huggingface.co/docs/trackio/track#logging-3d-objects)
 
 ## FlashOCC 语义占用
 
@@ -162,19 +202,18 @@ uv run --locked python "$MMDET3D_ROOT/tools/train.py" "$config" --cfg-options pr
 
 MMDetection3D 提供 Circle NMS 和 DCN 检测头两个 nuScenes CenterPoint-Pillar 检查点。两者都用 `PillarFeatureNet → PointPillarsScatter → SECOND`。Scatter 只把柱特征放回网格，没有可训练参数。源 SECOND 从 64 通道柱特征提取三个阶段的特征，本项目的 SECOND 接收融合后的 256 通道特征并使用两个阶段，因此默认只从该检查点迁移 PFN。[官方权重索引](https://github.com/open-mmlab/mmdetection3d/blob/fe25f7a51d36e3702f961e198894580d83c4387b/configs/centerpoint/metafile.yml#L71-L95) · [本项目的点云与融合配置](configs/_base_/bevformer_pillars.py)
 
-单独选择某一路或使用本地检查点时，直接用 `--cfg-options` 设置 `model.camera_pretrained.checkpoint`、`model.lidar_pretrained.checkpoint` 和 `model.img_backbone.init_cfg=None`。将对应的 `checkpoint` 设为 `None` 可跳过该路加载。也可以在派生 Python 配置中写路径。
+单独选择某一路或使用本地检查点时，直接用 `--cfg-options` 设置 `model.camera_pretrained.checkpoint`、`model.lidar_pretrained.checkpoint` 和 `model.img_backbone.init_cfg=None`。将对应的 `checkpoint` 设为 `None` 可跳过该路加载。也可以用 Python 读取基础配置、覆盖权重路径并导出新配置。
 
 ```python
-from mmengine.config import read_base
+from mmengine.config import Config
 
-with read_base():
-    from .bevformer_pillars_r50_nuscenes import *
-
-model = dict(
-    model,
-    img_backbone=dict(model['img_backbone'], init_cfg=None),
-    camera_pretrained='/path/to/bevformer_tiny.pth',
-    lidar_pretrained='/path/to/pointpillars.pth')
+cfg = Config.fromfile('bevformer_pillars/configs/bevformer_pillars_r50_nuscenes.py')
+cfg.merge_from_dict({
+    'model.img_backbone.init_cfg': None,
+    'model.camera_pretrained.checkpoint': '/path/to/bevformer_tiny.pth',
+    'model.lidar_pretrained.checkpoint': '/path/to/pointpillars.pth',
+})
+cfg.dump('bevformer_pillars_local_weights.py')
 ```
 
 自动匹配支持原始 state dict、MMEngine 的 `state_dict` 包装和 DDP 的 `module.` 前缀。加载器按模块、参数名和形状匹配，识别 BEVFormer V1 编码器以及 MMDetection3D 的 `voxel_encoder` 和 `pts_voxel_encoder`。日志给出每个目标模块匹配数、总张量数和形状冲突示例。某一路整份文件没有匹配到任何模型参数时，初始化报错并指出文件名。
@@ -200,7 +239,7 @@ model = dict(
 
 两路的计算网格都从纵向 −30 m 延伸到 80.4 m，因此纵向 368、横向 200 的柱网格恰好对应 184 × 100 个融合格（x、y）。最后一排覆盖 79.8–80.4 m，格心在 80.1 m。只有 79.8–80 m 接收有效点云，检测框中心和地图折线的前界均为 80 m。占用预测的前界独立配置为 30 m。[网格配置](configs/bev_grid.py) · [柱网格对齐与下采样](models/encoders/pillar.py)
 
-修改共享网格时，可在 `bev_grid.py` 中设置 `point_cloud_range`、`bev_resolution` 和 `pillar_size`，也可通过 `--cfg-options bev_resolution=0.5` 等参数覆盖。Runner 在合并覆盖后统一更新模型、标注和评估所用的网格。程序内合并覆盖并直接构建组件时，先调用 `cfg = configure_task_data(cfg)`。[网格推导](geometry/grid.py) · [配置解析](engine/task_runner.py)
+`bev_grid.py` 写明默认物理范围、格宽、网格尺寸和补边后的范围。修改文件中的默认网格时，把相关字段一起更新。Runner 校验这些值，报错会列出不一致的字段与期望值。单次实验可以用 `--cfg-options bev_resolution=0.5` 等参数覆盖输入，Runner 会同步推导模型、标注和评估用的网格。程序内合并覆盖后可调用 `cfg = configure_task_data(cfg)` 获得生效值。[网格配置](configs/bev_grid.py) · [配置解析](engine/task_runner.py)
 
 点云预处理配置为 `voxel=False`，增强后的原始点直接进入 `PointToPillars`。同一 XY 格内不同高度的点进入同一根柱，保留各自的 z、强度和时间差。每柱最多取 32 个点，按输入顺序保留，训练与推理每个样本的柱数上限分别为 60,000 和 80,000。传给 PFN 和 scatter 的坐标为 `(batch, 0, iy, ix)`。配置中的 `pts_voxel_encoder` 对应官方 CenterPoint-Pillar 检查点里的 `PillarFeatureNet`。[分柱实现](models/encoders/pillar.py) · [点云分支配置](configs/_base_/bevformer_pillars.py)
 

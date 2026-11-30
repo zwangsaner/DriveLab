@@ -32,6 +32,7 @@ class FlashOCCHead2D(nn.Module):
         bev_grid_range=None,
         bev_shape=None,
         output_resolution=None,
+        z_range=None,
     ):
         super().__init__()
         self.num_z = num_z
@@ -45,7 +46,7 @@ class FlashOCCHead2D(nn.Module):
         self.register_buffer("sampling_grid", None, persistent=False)
         if self.bev_shape is not None and bev_grid_range is not None:
             grid = OccupancyGrid(
-                bev_grid_range, self.bev_shape, roi_xy, output_resolution
+                bev_grid_range, self.bev_shape, roi_xy, output_resolution, z_range
             )
             self.full_occ_shape = grid.full_shape
             self.output_xy, self.output_grid_range = grid.window, grid.bounds
@@ -74,9 +75,9 @@ class FlashOCCHead2D(nn.Module):
                 if self.resize is None:
                     grid = np.stack(np.meshgrid(*normalized_xy, indexing="xy"), axis=-1)
                     self.sampling_grid = torch.from_numpy(grid.astype(np.float32))
-        elif roi_xy is not None or output_resolution is not None:
+        elif roi_xy is not None or output_resolution is not None or z_range is not None:
             raise ValueError(
-                "Cropping or resizing FlashOCC needs the shared bev_grid_range and bev_shape."
+                "Configuring the FlashOCC output grid needs the shared bev_grid_range and bev_shape."
             )
         self.final_conv = nn.Sequential(
             nn.Conv2d(in_channels, hidden_channels, 3, padding=1), nn.ReLU(inplace=True)

@@ -1,5 +1,4 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-# ruff: noqa: F403, F405
 from mmengine.config import read_base
 from projects.bevformer_pillars.datasets.map_data import PackMapDetInputs
 from projects.bevformer_pillars.datasets.nuscenes import (
@@ -15,8 +14,53 @@ from projects.bevformer_pillars.models.temporal_detector import (
 )
 
 with read_base():
-    from ..engine.config import with_cbgs_dataset
-    from .bevformer_pillars_r50_nuscenes_single_scale import *
+    from ._base_.nuscenes_data import (
+        dataset,
+        load_train_images,
+        meta_keys,
+        nuscenes_version,
+        to_key_ego,
+    )
+    from .bevformer_pillars_r50_nuscenes_single_scale import (
+        bbox_voxel_size,
+        bev_grid_range,
+        bev_resolution,
+        bev_shape,
+        default_hooks,
+        default_scope,
+        enable_occ,
+        env_cfg,
+        flashocc_head,
+        grid_size,
+        load_from,
+        log_level,
+        log_processor,
+        model,
+        occ_evaluator,
+        occ_target,
+        optim_wrapper,
+        param_scheduler,
+        pillar_grid_range,
+        pillar_size,
+        point_cloud_range,
+        pretrained,
+        pretrained_checkpoints,
+        resolved_bev_grid_inputs,
+        resume,
+        runner_type,
+        test_cfg,
+        test_evaluator,
+        test_pipeline,
+        train_cfg,
+        train_dataloader,
+        train_pipeline,
+        val_cfg,
+        val_dataloader,
+        val_evaluator,
+        validate_bev_grid,
+        visualizer,
+        voxel_size,
+    )
 
 model = dict(
     model,
@@ -28,7 +72,7 @@ model = dict(
 # Shuffled anchors carry exactly one predecessor's cameras and calibration.
 # The normal pipeline supplies all three targets for the current frame only.
 history_pipeline = [
-    train_pipeline[0],
+    load_train_images,
     to_key_ego,
     dict(
         type=PackMapDetInputs,
@@ -36,19 +80,24 @@ history_pipeline = [
         meta_keys=(*meta_keys, "scene_token"),
     ),
 ]
-_temporal_dataset = dict(type=TemporalNuScenesDataset, metadata_version=nuscenes_version)
-dataset = dict(dataset, **_temporal_dataset)
-train_dataloader = with_cbgs_dataset(
+dataset = dict(dataset, type=TemporalNuScenesDataset, metadata_version=nuscenes_version)
+train_dataloader = dict(
     train_dataloader,
-    history_pipeline=history_pipeline,
-    **_temporal_dataset,
+    dataset=dict(
+        train_dataloader["dataset"],
+        dataset=dict(
+            train_dataloader["dataset"]["dataset"],
+            type=TemporalNuScenesDataset,
+            metadata_version=nuscenes_version,
+            history_pipeline=history_pipeline,
+        ),
+    ),
 )
 val_dataloader = dict(
     val_dataloader,
-    dataset=dict(val_dataloader["dataset"], **_temporal_dataset),
+    dataset=dict(val_dataloader["dataset"], type=TemporalNuScenesDataset, metadata_version=nuscenes_version),
     sampler=dict(type=SceneSequentialSampler),
 )
 test_dataloader = val_dataloader
-del _temporal_dataset, with_cbgs_dataset
 
 work_dir = "./work_dirs/bevformer_pillars_r50_nuscenes_temporal"

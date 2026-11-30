@@ -1,15 +1,15 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from collections import defaultdict
 
+from mmengine.dataset import Compose
+from mmengine.dist import get_dist_info
+from mmengine.fileio import join_path, load
+from mmengine.registry import DATA_SAMPLERS
 from torch.utils.data import Sampler
 
 from mmdet3d.datasets import NuScenesDataset
 from mmdet3d.models.data_preprocessors import Det3DDataPreprocessor
 from mmdet3d.registry import DATASETS, MODELS
-from mmengine.dataset import Compose
-from mmengine.dist import get_dist_info
-from mmengine.fileio import join_path, load
-from mmengine.registry import DATA_SAMPLERS
 
 from ..geometry.frames import keyframe_lidar2ego
 
@@ -34,9 +34,7 @@ class TemporalNuScenesDataset(NuScenesDataset):
         with_det_annotations=True,
         **kwargs,
     ):
-        self.history_pipeline = (
-            Compose(history_pipeline) if history_pipeline is not None else None
-        )
+        self.history_pipeline = Compose(history_pipeline) if history_pipeline is not None else None
         self.metadata_version = metadata_version
         self.with_det_annotations = with_det_annotations
         super().__init__(*args, **kwargs)
@@ -50,34 +48,20 @@ class TemporalNuScenesDataset(NuScenesDataset):
         table = None
         for record in records:
             links = record
-            if "scene_token" not in record or not (
-                "prev" in record or "prev_sample_token" in record
-            ):
+            if "scene_token" not in record or not ("prev" in record or "prev_sample_token" in record):
                 if table is None:
-                    path = join_path(
-                        self.data_root, self.metadata_version, "sample.json"
-                    )
-                    table = {
-                        r["token"]: r
-                        for r in load(path, backend_args=self.backend_args)
-                    }
+                    path = join_path(self.data_root, self.metadata_version, "sample.json")
+                    table = {r["token"]: r for r in load(path, backend_args=self.backend_args)}
                 links = table[record["token"]]
             record["scene_token"] = links["scene_token"]
-            record["prev_sample_token"] = (
-                links.get("prev_sample_token", links.get("prev")) or ""
-            )
+            record["prev_sample_token"] = links.get("prev_sample_token", links.get("prev")) or ""
         if self.history_pipeline is not None:
             for record in records:
                 prev = by_token.get(record["prev_sample_token"])
                 if prev is None:
                     continue
-                if (
-                    prev["scene_token"] != record["scene_token"]
-                    or prev["timestamp"] >= record["timestamp"]
-                ):
-                    raise ValueError(
-                        f"Invalid previous keyframe for {record['token']}."
-                    )
+                if prev["scene_token"] != record["scene_token"] or prev["timestamp"] >= record["timestamp"]:
+                    raise ValueError(f"Invalid previous keyframe for {record['token']}.")
                 # Keep only previous sensor metadata. No sweeps, map, boxes or Occ labels.
                 record["previous_camera"] = dict(
                     images=prev["images"],
@@ -95,12 +79,7 @@ class TemporalNuScenesDataset(NuScenesDataset):
             return None
         record = self.get_data_info(index)
         sample = packed["data_samples"]
-        sample.set_metainfo(
-            {
-                k: record[k]
-                for k in ("scene_token", "token", "prev_sample_token", "timestamp")
-            }
-        )
+        sample.set_metainfo({k: record[k] for k in ("scene_token", "token", "prev_sample_token", "timestamp")})
         if self.history_pipeline is not None:
             prev = record.get("previous_camera")
             packed["inputs"]["prev_img"] = None
@@ -110,9 +89,7 @@ class TemporalNuScenesDataset(NuScenesDataset):
                 prev["lidar_aug_matrix"] = sample.lidar_aug_matrix.copy()
                 history = self.history_pipeline(prev)
                 packed["inputs"]["prev_img"] = history["inputs"]["img"]
-                sample.set_metainfo(
-                    dict(prev_camera_meta=history["data_samples"].metainfo)
-                )
+                sample.set_metainfo(dict(prev_camera_meta=history["data_samples"].metainfo))
         return packed
 
 
@@ -129,9 +106,7 @@ class TemporalDet3DDataPreprocessor(Det3DDataPreprocessor):
         indices = [i for i, img in enumerate(previous) if img is not None]
         if indices:
             images = [previous[i] for i in indices]
-            output["inputs"]["prev_imgs"] = self.collate_data(
-                dict(inputs=dict(img=images))
-            )["inputs"]["imgs"]
+            output["inputs"]["prev_imgs"] = self.collate_data(dict(inputs=dict(img=images)))["inputs"]["imgs"]
             output["inputs"]["prev_indices"] = indices
         return output
 
@@ -146,11 +121,7 @@ class SceneSequentialSampler(Sampler):
         for i in range(len(dataset)):
             record = dataset.get_data_info(i)
             scenes[record["scene_token"]].append((record["timestamp"], i))
-        self.indices = [
-            i
-            for scene in list(scenes.values())[rank::world_size]
-            for _, i in sorted(scene)
-        ]
+        self.indices = [i for scene in list(scenes.values())[rank::world_size] for _, i in sorted(scene)]
 
     def __iter__(self):
         return iter(self.indices)

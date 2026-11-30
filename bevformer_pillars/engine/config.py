@@ -1,5 +1,5 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-"""Compose config dictionaries during loading and runner setup."""
+"""Prepare config dictionaries for the runner."""
 
 
 def with_pretrained_checkpoints(model, camera, lidar):
@@ -15,20 +15,6 @@ def with_pretrained_checkpoints(model, camera, lidar):
     return model
 
 
-def with_cbgs_dataset(loader, **updates):
-    cbgs = loader["dataset"]
-    dataset = dict(cbgs["dataset"], **updates)
-    return dict(loader, dataset=dict(cbgs, dataset=dataset))
-
-
-def task_heads_with_channels(model, channels):
-    return {
-        name: dict(model[name], in_channels=channels)
-        for name in ("bbox_head", "map_head", "occ_head")
-        if model.get(name) is not None
-    }
-
-
 def occ_target_from_head(target, head, view_transform):
     # ConfigDict.copy() preserves lazy component types for config dumps.
     target = target.copy()
@@ -39,4 +25,6 @@ def occ_target_from_head(target, head, view_transform):
         bev_shape=view_transform["bev_shape"],
         bev_grid_range=view_transform["point_cloud_range"],
     )
+    if "z_range" in head or "z_range" in target:
+        target["z_range"] = head.get("z_range")
     return target

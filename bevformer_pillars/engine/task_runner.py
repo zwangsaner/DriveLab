@@ -8,14 +8,12 @@ from ..datasets.nuscenes import NuScenesSensorDataset
 from ..geometry.grid import derive_bev_grid
 from .config import occ_target_from_head, with_pretrained_checkpoints
 
+_OCC_TARGET_TYPES = {"LoadOcc3D", "LoadPanoBenchNuScenes"}
+
 
 def _component_name(config):
     component = config["type"]
-    return (
-        component.rsplit(".", 1)[-1]
-        if isinstance(component, str)
-        else component.__name__
-    )
+    return component.rsplit(".", 1)[-1] if isinstance(component, str) else component.__name__
 
 
 def _apply_experiment_options(cfg):
@@ -40,10 +38,14 @@ def _apply_experiment_options(cfg):
 def _update_pipeline_grid(pipeline, cfg):
     for step in pipeline:
         name = _component_name(step)
-        if name in ("FilterLidarRange", "ObjectRangeFilter", "LoadNuScenesMapVectors", "LoadOcc3D"):
+        if name == "LoadNuScenesMapVectors" or name in _OCC_TARGET_TYPES:
+            step.update(
+                point_cloud_range=cfg.point_cloud_range,
+                bev_grid_range=cfg.bev_grid_range,
+                bev_shape=cfg.bev_shape,
+            )
+        elif name in ("FilterLidarRange", "ObjectRangeFilter"):
             step["point_cloud_range"] = cfg.point_cloud_range
-        if name in ("LoadNuScenesMapVectors", "LoadOcc3D"):
-            step.update(bev_grid_range=cfg.bev_grid_range, bev_shape=cfg.bev_shape)
 
 
 def _update_head_grids(cfg):
@@ -71,10 +73,21 @@ def _resolve_bev_grid(cfg):
     if previous is None:
         return False  # Older snapshots already carry their resolved geometry.
     current = (tuple(cfg.point_cloud_range), cfg.bev_resolution, tuple(cfg.pillar_size))
+    grid = derive_bev_grid(*current)
     if current == previous:
-        return False  # Preserve explicit overrides of individual model or data fields.
+        mismatches = [
+            f"{name}={cfg.get(name)!r}, expected {value!r}" for name, value in grid.items() if cfg.get(name) != value
+        ]
+        if not mismatches:
+            return False  # Preserve explicit overrides of individual model or data fields.
+        if cfg.get("validate_bev_grid", False):
+            raise ValueError(
+                "The declared BEV grid does not match the configured range and cell sizes. "
+                "Update the grid fields together in bev_grid.py or override the inputs with --cfg-options. "
+                + ". ".join(mismatches)
+            )
 
-    for name, value in derive_bev_grid(*current).items():
+    for name, value in grid.items():
         cfg[name] = value
     cfg.resolved_bev_grid_inputs = current
 
@@ -100,21 +113,13 @@ def _resolve_bev_grid(cfg):
 
 def _training_pipeline(pipeline, *, boxes, occ_target):
     if occ_target is not None:
-        pipeline = [step for step in pipeline if _component_name(step) != "LoadOcc3D"]
-        pack_index = next(
-            i
-            for i, step in enumerate(pipeline)
-            if _component_name(step) == "PackMapDetInputs"
-        )
+        pipeline = [step for step in pipeline if _component_name(step) not in _OCC_TARGET_TYPES]
+        pack_index = next(i for i, step in enumerate(pipeline) if _component_name(step) == "PackMapDetInputs")
         pipeline.insert(pack_index, occ_target)
     if not boxes:
         for step in pipeline:
             if _component_name(step) == "PackMapDetInputs":
-                step["keys"] = [
-                    key
-                    for key in step["keys"]
-                    if key not in ("gt_bboxes_3d", "gt_labels_3d")
-                ]
+                step["keys"] = [key for key in step["keys"] if key not in ("gt_bboxes_3d", "gt_labels_3d")]
     return pipeline
 
 
@@ -141,7 +146,7 @@ def configure_task_data(cfg):
         disabled.update(("LoadNuScenesMapVectors", "VectorMapMetric"))
     occ_target = None
     if occ is None:
-        disabled.update(("LoadOcc3D", "Occ3DMetric"))
+        disabled.update(_OCC_TARGET_TYPES | {"Occ3DMetric"})
     else:
         occ_target = occ_target_from_head(cfg.occ_target, occ, cfg.model.view_transform)
         cfg.occ_target = occ_target
@@ -169,18 +174,12 @@ def configure_task_data(cfg):
             # box leaves the augmented ROI. Respect an explicit dataset policy.
             dataset.setdefault("filter_empty_gt", False)
         if not boxes and dataset_type in ("NuScenesDataset", "NuScenesSensorDataset"):
-            dataset.update(
-                type=NuScenesSensorDataset.__name__,
-                filter_empty_gt=False,
-                load_eval_anns=False,
-            )
+            dataset.update(filter_empty_gt=False, load_eval_anns=False)
+            if dataset_type == "NuScenesDataset":
+                dataset["type"] = NuScenesSensorDataset.__name__
         if not boxes and dataset_type == "TemporalNuScenesDataset":
-            dataset.update(
-                with_det_annotations=False, filter_empty_gt=False, load_eval_anns=False
-            )
-        pipeline = [
-            step for step in dataset.pipeline if _component_name(step) not in disabled
-        ]
+            dataset.update(with_det_annotations=False, filter_empty_gt=False, load_eval_anns=False)
+        pipeline = [step for step in dataset.pipeline if _component_name(step) not in disabled]
         if grid_changed:
             _update_pipeline_grid(pipeline, cfg)
         if split == "train":
@@ -211,9 +210,7 @@ class BEVTaskRunner(Runner):
         return super().from_cfg(configure_task_data(cfg))
 
     def train(self):
-        if all(
-            self.cfg.model.get(k) is None for k in ("bbox_head", "map_head", "occ_head")
-        ):
+        if all(self.cfg.model.get(k) is None for k in ("bbox_head", "map_head", "occ_head")):
             self.logger.info("No task heads enabled. Skipping training.")
             return self.model
         return super().train()

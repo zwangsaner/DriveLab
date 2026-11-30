@@ -1,0 +1,45 @@
+# Use modern syntax supported by Python 3.11 and newer.
+target-version = "py311"
+line-length = 120
+indent-width = 4
+
+# Include local Python configs in checkpoints/, even though Git ignores them.
+respect-gitignore = false
+include = ["*.py", "*.pyi"]
+extend-exclude = [
+    ".agents",
+    ".aws",
+    ".codex",
+    ".dist_test",
+    "__pycache__",
+    "*.egg-info",
+    "build",
+    "dist",
+    "data",
+    "env",
+    "ENV",
+    "env.bak",
+    "venv.bak",
+    "exps",
+    "mmdet3d/.mim",
+    "outputs",
+    "work_dirs",
+]
+
+[lint]
+# Keep linting limited to import order; ruff format handles code layout.
+select = ["I"]
+
+[lint.per-file-ignores]
+# MMEngine wildcard imports determine config inheritance and override order.
+"mmdet3d/configs/**/*.py" = ["I001"]
+
+[lint.isort]
+known-first-party = ["mmdet3d"]
+extra-standard-library = ["setuptools"]
+
+[format]
+quote-style = "double"
+indent-style = "space"
+line-ending = "lf"
+docstring-code-format = true

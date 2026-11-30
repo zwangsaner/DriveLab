@@ -5,6 +5,8 @@ import cv2
 import numpy as np
 import torch
 from mmcv.transforms import BaseTransform
+from mmengine.fileio import load
+from mmengine.structures import InstanceData, PixelData
 from shapely.affinity import affine_transform
 from shapely.geometry import LineString, Polygon, box
 from shapely.ops import linemerge, unary_union
@@ -12,8 +14,6 @@ from shapely.strtree import STRtree
 
 from mmdet3d.datasets.transforms import Pack3DDetInputs
 from mmdet3d.registry import TRANSFORMS
-from mmengine.fileio import load
-from mmengine.structures import InstanceData, PixelData
 
 from ..geometry.frames import keyframe_bev2ego
 from ..geometry.grid import cell_indices, metric_axis
@@ -28,9 +28,7 @@ def resample_line(xy, count):
     xy = xy[np.r_[True, lengths > 0]]
     dist = np.r_[0.0, np.cumsum(lengths[lengths > 0])]
     steps = np.linspace(0.0, dist[-1], count)
-    return np.stack([np.interp(steps, dist, col) for col in xy.T], axis=1).astype(
-        np.float32
-    )
+    return np.stack([np.interp(steps, dist, col) for col in xy.T], axis=1).astype(np.float32)
 
 
 def _affine(geom, matrix):
@@ -136,22 +134,14 @@ class LoadNuScenesMapVectors(BaseTransform):
         if self._locations is None:
             folder = self.root / self.version
             logs = {r["token"]: r["location"] for r in load(str(folder / "log.json"))}
-            scenes = {
-                r["token"]: logs[r["log_token"]]
-                for r in load(str(folder / "scene.json"))
-            }
-            self._locations = {
-                r["token"]: scenes[r["scene_token"]]
-                for r in load(str(folder / "sample.json"))
-            }
+            scenes = {r["token"]: logs[r["log_token"]] for r in load(str(folder / "scene.json"))}
+            self._locations = {r["token"]: scenes[r["scene_token"]] for r in load(str(folder / "sample.json"))}
         return self._locations[sample["token"]]
 
     def annotations(self, sample):
         location = self._location(sample)
         if location not in self._cities:
-            self._cities[location] = _CityMap(
-                self.root / "maps" / "expansion" / f"{location}.json"
-            )
+            self._cities[location] = _CityMap(self.root / "maps" / "expansion" / f"{location}.json")
         pose = np.asarray(sample["ego2global"]) @ keyframe_bev2ego(sample)
         # A map vertex supplies world XY. Intersect its vertical line with
         # the local BEV z=0 plane, including the vehicle's pitch and roll.
@@ -166,13 +156,8 @@ class LoadNuScenesMapVectors(BaseTransform):
             nx, ny = self.bev_shape
             mask = np.zeros((ny, nx), dtype=np.uint8)
             bounds = np.asarray(self.bev_grid_range)
-            edges = [
-                metric_axis(bounds[i], n, upper=bounds[i + 3])
-                for i, n in enumerate((nx, ny))
-            ]
-        for label, vertices in self._cities[location].clipped_lines(
-            world_patch, world_to_local, self.patch
-        ):
+            edges = [metric_axis(bounds[i], n, upper=bounds[i + 3]) for i, n in enumerate((nx, ny))]
+        for label, vertices in self._cities[location].clipped_lines(world_patch, world_to_local, self.patch):
             labels.append(label)
             points.append(resample_line(vertices, self.num_points))
             closed.append(np.allclose(vertices[0], vertices[-1], rtol=0.0, atol=1e-5))
@@ -183,9 +168,7 @@ class LoadNuScenesMapVectors(BaseTransform):
                 pixels = cell_indices(vertices.astype(np.float32), edges)
                 cv2.polylines(mask, [pixels.astype(np.int32)], False, 1, 1)
         gt = InstanceData(
-            points=torch.from_numpy(
-                np.asarray(points, dtype=np.float32).reshape(-1, self.num_points, 2)
-            ),
+            points=torch.from_numpy(np.asarray(points, dtype=np.float32).reshape(-1, self.num_points, 2)),
             labels=torch.tensor(labels, dtype=torch.long),
             closed=torch.tensor(closed, dtype=torch.bool),
         )
@@ -206,9 +189,7 @@ class PackMapDetInputs(Pack3DDetInputs):
         if "gt_map_vectors" in results:
             sample.gt_map_vectors = results["gt_map_vectors"]
             if results["gt_map_mask"] is not None:
-                sample.gt_map_mask = PixelData(
-                    data=torch.from_numpy(results["gt_map_mask"][None])
-                )
+                sample.gt_map_mask = PixelData(data=torch.from_numpy(results["gt_map_mask"][None]))
         # The stock packer prioritizes image metadata over nested LiDAR
         # metadata when both modalities are present.
         lidar = results.get("lidar_points", {})

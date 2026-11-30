@@ -9,7 +9,7 @@ from .grid import metric_axis
 class OccupancyGrid:
     """XY prediction grid anchored at the lower edges of the augmented BEV."""
 
-    def __init__(self, bev_grid_range, bev_shape, roi_xy, output_resolution=None):
+    def __init__(self, bev_grid_range, bev_shape, roi_xy, output_resolution=None, z_range=None):
         bounds = np.asarray(bev_grid_range, dtype=np.float64)
         shape = np.asarray(bev_shape, dtype=int)
         if (
@@ -41,6 +41,11 @@ class OccupancyGrid:
 
         axes, window = [], []
         edges = bounds.copy()
+        if z_range is not None:
+            z_bounds = np.asarray(z_range, dtype=np.float64)
+            if z_bounds.shape != (2,) or not np.isfinite(z_bounds).all() or z_bounds[0] >= z_bounds[1]:
+                raise ValueError("z_range must contain increasing finite (zmin, zmax).")
+            edges[[2, 5]] = z_bounds
         for i, n in enumerate(shape):
             lo, hi = bounds[i], bounds[i + 3]
             if output_resolution is None:

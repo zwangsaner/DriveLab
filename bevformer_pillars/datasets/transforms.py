@@ -4,11 +4,11 @@ from io import BytesIO
 import numpy as np
 import torch
 from mmcv.transforms import BaseTransform
+from mmengine.fileio import get
 from PIL import Image, ImageEnhance
 
 from mmdet3d.datasets.transforms import LoadPointsFromMultiSweeps
 from mmdet3d.registry import TRANSFORMS
-from mmengine.fileio import get
 
 from ..geometry.frames import keyframe_lidar2ego
 
@@ -34,9 +34,7 @@ class LoadAlignedLidarSweeps(LoadPointsFromMultiSweeps):
             sweeps = [sweeps[i] for i in indices]
         for sweep in sweeps:
             lidar = sweep["lidar_points"]
-            points = (
-                self._load_points(lidar["lidar_path"]).reshape(-1, self.load_dim).copy()
-            )
+            points = self._load_points(lidar["lidar_path"]).reshape(-1, self.load_dim).copy()
             if self.remove_close:
                 points = self._remove_close(points)
             # Column vectors satisfy p_sweep = R @ p_key + t. For row
@@ -46,12 +44,10 @@ class LoadAlignedLidarSweeps(LoadPointsFromMultiSweeps):
             else:
                 # Earlier infos contain the two acquisition poses.
                 if key_to_global is None:
-                    key_to_global = np.asarray(
-                        results["ego2global"], dtype=np.float64
-                    ) @ np.asarray(results["lidar_points"]["lidar2ego"])
-                sweep_to_global = np.asarray(
-                    sweep["ego2global"], dtype=np.float64
-                ) @ np.asarray(lidar["lidar2ego"])
+                    key_to_global = np.asarray(results["ego2global"], dtype=np.float64) @ np.asarray(
+                        results["lidar_points"]["lidar2ego"]
+                    )
+                sweep_to_global = np.asarray(sweep["ego2global"], dtype=np.float64) @ np.asarray(lidar["lidar2ego"])
                 pose = np.linalg.solve(sweep_to_global, key_to_global)
             points[:, :3] = (points[:, :3] - pose[:3, 3]) @ pose[:3, :3]
             points[:, 4] = results["timestamp"] - sweep["timestamp"]
@@ -93,9 +89,7 @@ class ToKeyEgo(BaseTransform):
         results["bev2ego"] = np.eye(4, dtype=np.float64)
         if "lidar2img" in results:
             # Each v2 projection already accounts for its camera's exposure time.
-            results["ego2img"] = (
-                results["lidar2img"] @ np.linalg.inv(lidar2ego)
-            ).astype(np.float32)
+            results["ego2img"] = (results["lidar2img"] @ np.linalg.inv(lidar2ego)).astype(np.float32)
         if "points" in results:
             xyz = results["points"].tensor[:, :3]
             pose = xyz.new_tensor(lidar2ego)
@@ -103,9 +97,7 @@ class ToKeyEgo(BaseTransform):
         for record in (results, results.get("eval_ann_info") or {}):
             if "gt_bboxes_3d" in record:
                 ego2global = np.asarray(results["ego2global"], dtype=np.float64)
-                record["gt_bboxes_3d"] = self._boxes(
-                    record["gt_bboxes_3d"], lidar2ego, ego2global
-                )
+                record["gt_bboxes_3d"] = self._boxes(record["gt_bboxes_3d"], lidar2ego, ego2global)
         return results
 
 
@@ -202,12 +194,8 @@ class LoadFullFrameMultiViewImages(BaseTransform):
         self.backend_args = backend_args
         if scale_range is not None and not (0 < scale_range[0] <= scale_range[1]):
             raise ValueError("Expected a positive ordered scale range.")
-        if color_jitter is not None and (
-            len(color_jitter) != 3 or any(not 0 <= s <= 1 for s in color_jitter)
-        ):
-            raise ValueError(
-                "Expected brightness, contrast and saturation strengths in [0, 1]."
-            )
+        if color_jitter is not None and (len(color_jitter) != 3 or any(not 0 <= s <= 1 for s in color_jitter)):
+            raise ValueError("Expected brightness, contrast and saturation strengths in [0, 1].")
         self.scale_range = scale_range
         self.color_jitter = color_jitter
 
@@ -216,15 +204,9 @@ class LoadFullFrameMultiViewImages(BaseTransform):
 
     def transform(self, results):
         images, paths, projections, affines, view_shapes = [], [], [], [], []
-        scale = (
-            self.scale
-            if self.scale_range is None
-            else np.random.uniform(*self.scale_range)
-        )
+        scale = self.scale if self.scale_range is None else np.random.uniform(*self.scale_range)
         color_factors = (
-            []
-            if self.color_jitter is None
-            else [np.random.uniform(1 - s, 1 + s) for s in self.color_jitter]
+            [] if self.color_jitter is None else [np.random.uniform(1 - s, 1 + s) for s in self.color_jitter]
         )
         for camera in self.cameras:
             info = results["images"][camera]
@@ -264,9 +246,7 @@ class LoadFullFrameMultiViewImages(BaseTransform):
         # Only variable-sized full-frame views need padding before stacking.
         max_h, max_w = np.max(view_shapes, axis=0)
         results["img"] = [
-            img
-            if (h, w) == (max_h, max_w)
-            else np.pad(img, ((0, max_h - h), (0, max_w - w), (0, 0)))
+            img if (h, w) == (max_h, max_w) else np.pad(img, ((0, max_h - h), (0, max_w - w), (0, 0)))
             for img, (h, w) in zip(images, view_shapes)
         ]
         results.update(
@@ -306,9 +286,7 @@ class LoadCroppedMultiViewImages(LoadFullFrameMultiViewImages):
             color_jitter=color_jitter,
         )
         for size in (resize_size, crop_size):
-            if len(size) != 2 or any(
-                not isinstance(n, (int, np.integer)) or n < 1 for n in size
-            ):
+            if len(size) != 2 or any(not isinstance(n, (int, np.integer)) or n < 1 for n in size):
                 raise ValueError("Expected positive integer (width, height) sizes.")
         if any(c > r for c, r in zip(crop_size, resize_size)):
             raise ValueError("crop_size must fit inside resize_size.")

@@ -145,6 +145,10 @@ def test_occupancy_roi_config_drives_training_and_evaluation(roi_xy, resolution,
 def test_single_task_config(filename, head, transform, metric):
     cfg = Config.fromfile(BASE_CONFIG.with_name(filename))
     active = configure_task_data(cfg)
+    declared = cfg.to_dict()
+    effective = active.to_dict()
+    for key in ("model", "train_dataloader", "val_dataloader", "test_dataloader", "val_evaluator", "test_evaluator"):
+        assert declared[key] == effective[key]
     heads = {name for name in ("bbox_head", "map_head", "occ_head") if active.model.get(name) is not None}
     assert heads == {head}
     dataset = active.train_dataloader.dataset
@@ -172,6 +176,15 @@ def test_enable_occ_uses_overridden_head_template():
     assert active.model.occ_head.output_resolution == 0.2
     target = TRANSFORMS.build(active.val_evaluator[-1].target)
     assert target.shape == (60, 60, 16)
+
+
+def test_inconsistent_grid_declarations_report_expected_values():
+    cfg = Config.fromfile(BASE_CONFIG)
+    cfg.bev_resolution = 0.5
+    # Source edits also update the input tuple during loading.
+    cfg.resolved_bev_grid_inputs = (tuple(cfg.point_cloud_range), cfg.bev_resolution, tuple(cfg.pillar_size))
+    with pytest.raises(ValueError, match=r"bev_shape=\[184, 100\], expected \[220, 120\]"):
+        configure_task_data(cfg)
 
 
 def test_grid_overrides_drive_model_and_data(tmp_path, occ_cfg):

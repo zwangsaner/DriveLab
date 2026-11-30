@@ -5,7 +5,6 @@ import torch
 from mmdet3d.registry import METRICS, TRANSFORMS
 from mmengine.evaluator import BaseMetric
 
-from ..datasets.occ_data import LoadOcc3D
 from ..geometry.occ_grid import crop_full_bev_labels
 
 
@@ -15,10 +14,13 @@ class Occ3DMetric(BaseMetric):
 
     default_prefix = "occ"
 
-    def __init__(self, target, num_classes=18, **kwargs):
+    def __init__(self, target, num_classes=18, free_class=None, **kwargs):
         super().__init__(**kwargs)
-        self.loader: LoadOcc3D = TRANSFORMS.build(target)
+        self.loader = TRANSFORMS.build(target)
         self.num_classes = num_classes
+        self.free_class = num_classes - 1 if free_class is None else free_class
+        if not 0 <= self.free_class < num_classes:
+            raise ValueError("free_class must be a valid semantic class index.")
 
     def process(self, data_batch, data_samples):
         n = self.num_classes
@@ -55,7 +57,7 @@ class Occ3DMetric(BaseMetric):
         hits = np.diag(hist)
         union = hist.sum(0) + hist.sum(1) - hits
         iou = np.divide(hits, union, out=np.full(hits.shape, np.nan), where=union > 0)
-        occupied = iou[:-1]  # Occ3D's last class is free space.
+        occupied = iou[np.arange(self.num_classes) != self.free_class]
         return {
             "mIoU": float(np.nanmean(occupied))
             if np.isfinite(occupied).any()

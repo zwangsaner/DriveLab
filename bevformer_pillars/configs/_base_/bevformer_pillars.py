@@ -21,24 +21,15 @@ from mmdet3d.models.voxel_encoders import PillarFeatureNet
 
 with read_base():
     from ..bev_grid import (
-        bbox_voxel_size,
         bev_grid_range,
-        bev_resolution,
         bev_shape,
         cameras,
-        class_names,
         grid_size,
-        map_classes,
-        map_num_points,
-        out_size_factor,
         pillar_grid_range,
         pillar_size,
         point_cloud_range,
-        resolved_bev_grid_inputs,
         voxel_size,
     )
-    from .nuscenes_data import *  # noqa: F401,F403
-    from .runtime import *  # noqa: F401,F403
 
 # Optional overrides resolved by BEVTaskRunner.
 pretrained = None
@@ -57,6 +48,7 @@ pretrained_checkpoints = dict(
 )
 
 camera_embed_dims = 256
+bev_channels = 256
 
 model = dict(
     type=BEVFormerPillarFusion,
@@ -123,11 +115,11 @@ model = dict(
         type=PointPillarsScatter, in_channels=64, output_shape=grid_size[1::-1]
     ),
     fusion_layer=dict(
-        type=ConvFuser, in_channels=[camera_embed_dims, 256], out_channels=256
+        type=ConvFuser, in_channels=[camera_embed_dims, 256], out_channels=bev_channels
     ),
     pts_backbone=dict(
         type=SECOND,
-        in_channels=256,
+        in_channels=bev_channels,
         out_channels=[128, 256],
         layer_nums=[5, 5],
         layer_strides=[1, 2],

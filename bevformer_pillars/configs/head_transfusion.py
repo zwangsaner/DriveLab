@@ -16,7 +16,47 @@ from torch.nn import LayerNorm, ReLU
 from mmdet3d.structures.ops import BboxOverlaps3D
 
 with read_base():
-    from ._base_.bevformer_pillars import *  # noqa: F401,F403
+    from ._base_.bevformer_pillars import model, pretrained, pretrained_checkpoints
+    from ._base_.nuscenes_data import (
+        bbox_evaluator,
+        detection_transforms,
+        pack_detection_inputs,
+        test_dataloader,
+        test_pipeline,
+        train_dataloader,
+        val_dataloader,
+    )
+    from ._base_.runtime import (
+        default_hooks,
+        default_scope,
+        env_cfg,
+        load_from,
+        log_level,
+        log_processor,
+        optim_wrapper,
+        param_scheduler,
+        resume,
+        runner_type,
+        test_cfg,
+        train_cfg,
+        val_cfg,
+        visualizer,
+    )
+    from .bev_grid import (
+        bbox_voxel_size,
+        bev_grid_range,
+        bev_resolution,
+        bev_shape,
+        class_names,
+        grid_size,
+        out_size_factor,
+        pillar_grid_range,
+        pillar_size,
+        point_cloud_range,
+        resolved_bev_grid_inputs,
+        validate_bev_grid,
+        voxel_size,
+    )
 
 transfusion_head = dict(
     type=AlignedTransFusionHead,
@@ -92,5 +132,16 @@ transfusion_head = dict(
     loss_bbox=dict(type=L1Loss, reduction="mean", loss_weight=0.25),
 )
 
-model = dict(model, bbox_head=transfusion_head)  # noqa: F405
+model = dict(model, bbox_head=transfusion_head, map_head=None, occ_head=None)
+train_pipeline = [*detection_transforms, pack_detection_inputs]
+train_dataloader = dict(
+    train_dataloader,
+    dataset=dict(
+        train_dataloader["dataset"],
+        dataset=dict(train_dataloader["dataset"]["dataset"], filter_empty_gt=True, pipeline=train_pipeline),
+    ),
+)
+val_evaluator = [bbox_evaluator]
+test_evaluator = val_evaluator
+
 work_dir = "./work_dirs/bevformer_pillars_r50_nuscenes_detection"
