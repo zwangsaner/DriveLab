@@ -21,6 +21,10 @@ VALIDATION_METRICS = {
     "map/mAP": "val/map_mAP",
     "occ/mIoU": "val/occ_mIoU",
 }
+AUXILIARY_TRAINING_METRICS = {
+    "loss_lidar_depth": "aux/lidar_depth_loss",
+    "occ.loss_coarse_geometry": "aux/occ_coarse_geometry_loss",
+}
 SCENE_FILES = {
     "visuals/ground_truth_3d": "ground_truth.glb",
     "visuals/prediction_3d": "prediction.glb",
@@ -38,7 +42,7 @@ def select_metrics(row, batch_size):
 
     losses = {"det": [], "map": [], "occ": []}
     for key, value in scalars.items():
-        if key == "loss" or "loss" not in key:
+        if key in ("loss", "loss_lidar_depth") or "loss" not in key:
             continue
         namespace = key.partition(".")[0]
         losses[namespace if namespace in ("map", "occ") else "det"].append(value)
@@ -47,6 +51,7 @@ def select_metrics(row, batch_size):
         for task, values in losses.items()
         if values and all(map(_finite, values))
     }
+    metrics.update({name: scalars[key] for key, name in AUXILIARY_TRAINING_METRICS.items() if _finite(scalars.get(key))})
     for key in ("lr", "grad_norm"):
         if _finite(scalars.get(key)):
             metrics[f"optim/{key}"] = scalars[key]

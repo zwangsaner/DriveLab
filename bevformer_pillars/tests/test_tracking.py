@@ -11,13 +11,15 @@ from bevformer_pillars.tools.track_training import select_metrics
 
 def test_training_metrics_group_weighted_task_losses():
     row = {
-        "loss": 22.0, "loss_heatmap": 6.0, "layer_-1_loss_bbox": 4.0,
+        "loss": 24.5, "loss_heatmap": 6.0, "layer_-1_loss_bbox": 4.0,
         "map.d0.one2many.loss_pts": 4.0, "map.loss_pts": 3.0, "occ.loss_ce": 5.0,
+        "loss_lidar_depth": 1.5, "occ.loss_coarse_geometry": 1.0,
         "matched_ious": 0.25, "time": 0.5, "data_time": 0.1, "memory": 12288,
         "lr": 1e-4, "grad_norm": float("inf"), "step": 50,
     }
     assert select_metrics(row, batch_size=4) == ({
-        "train/det_loss": 10.0, "train/map_loss": 7.0, "train/occ_loss": 5.0,
+        "train/det_loss": 10.0, "train/map_loss": 7.0, "train/occ_loss": 6.0,
+        "aux/lidar_depth_loss": 1.5, "aux/occ_coarse_geometry_loss": 1.0,
         "perf/samples_per_s": 8.0, "perf/gpu_peak_gib": 12.0, "optim/lr": 1e-4,
     }, False)
 
