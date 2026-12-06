@@ -4,12 +4,11 @@ from collections import defaultdict
 from mmengine.dataset import Compose
 from mmengine.dist import get_dist_info
 from mmengine.fileio import join_path, load
-from mmengine.registry import DATA_SAMPLERS
+from mmengine.registry import DATA_SAMPLERS, DATASETS, MODELS
 from torch.utils.data import Sampler
 
 from mmdet3d.datasets import NuScenesDataset
 from mmdet3d.models.data_preprocessors import Det3DDataPreprocessor
-from mmdet3d.registry import DATASETS, MODELS
 
 from ..geometry.frames import keyframe_lidar2ego
 
@@ -22,22 +21,42 @@ class NuScenesSensorDataset(NuScenesDataset):
         return None
 
 
+class _TemporalPipeline(Compose):
+    """Carry scene links through packing with the frame record the pipeline already receives."""
+
+    def __call__(self, record):
+        keys = ("scene_token", "token", "prev_sample_token", "history_sample_token", "timestamp")
+        links = {key: record[key] for key in keys if key in record}
+        previous = record.get("previous_camera")
+        packed = super().__call__(record)
+        if packed is not None:
+            packed["data_samples"].set_metainfo(links)
+            if previous is not None:
+                packed["previous_camera"] = previous
+        return packed
+
+
 @DATASETS.register_module()
 class TemporalNuScenesDataset(NuScenesDataset):
-    """Pair each anchor with its actual previous nuScenes camera keyframe."""
+    """Pair anchors with a camera keyframe at a fixed lag in the same scene."""
 
     def __init__(
         self,
         *args,
         history_pipeline=None,
+        history_stride=1,
         metadata_version="v1.0-trainval",
         with_det_annotations=True,
         **kwargs,
     ):
         self.history_pipeline = Compose(history_pipeline) if history_pipeline is not None else None
+        if history_stride < 1:
+            raise ValueError("history_stride must be at least one keyframe.")
+        self.history_stride = history_stride
         self.metadata_version = metadata_version
         self.with_det_annotations = with_det_annotations
         super().__init__(*args, **kwargs)
+        self.pipeline = _TemporalPipeline(self.pipeline.transforms)
 
     def parse_ann_info(self, info):
         return super().parse_ann_info(info) if self.with_det_annotations else None
@@ -55,13 +74,22 @@ class TemporalNuScenesDataset(NuScenesDataset):
                 links = table[record["token"]]
             record["scene_token"] = links["scene_token"]
             record["prev_sample_token"] = links.get("prev_sample_token", links.get("prev")) or ""
-        if self.history_pipeline is not None:
-            for record in records:
-                prev = by_token.get(record["prev_sample_token"])
-                if prev is None:
-                    continue
-                if prev["scene_token"] != record["scene_token"] or prev["timestamp"] >= record["timestamp"]:
+        if self.history_pipeline is None and self.history_stride == 1:
+            return records
+        for record in records:
+            prev = record
+            for _ in range(self.history_stride):
+                older = by_token.get(prev["prev_sample_token"])
+                if older is not None and (
+                    older["scene_token"] != record["scene_token"] or older["timestamp"] >= prev["timestamp"]
+                ):
                     raise ValueError(f"Invalid previous keyframe for {record['token']}.")
+                prev = older
+                if prev is None:
+                    break
+            if self.history_stride != 1:
+                record["history_sample_token"] = prev["token"] if prev is not None else ""
+            if self.history_pipeline is not None and prev is not None:
                 # Keep only previous sensor metadata. No sweeps, map, boxes or Occ labels.
                 record["previous_camera"] = dict(
                     images=prev["images"],
@@ -77,13 +105,11 @@ class TemporalNuScenesDataset(NuScenesDataset):
         packed = super().prepare_data(index)
         if packed is None:
             return None
-        record = self.get_data_info(index)
-        sample = packed["data_samples"]
-        sample.set_metainfo({k: record[k] for k in ("scene_token", "token", "prev_sample_token", "timestamp")})
+        prev = packed.pop("previous_camera", None)
         if self.history_pipeline is not None:
-            prev = record.get("previous_camera")
             packed["inputs"]["prev_img"] = None
             if prev is not None:
+                sample = packed["data_samples"]
                 # The two local grids share a training augmentation. Each image
                 # still carries its own sampled flip/crop and actual calibration.
                 prev["lidar_aug_matrix"] = sample.lidar_aug_matrix.copy()

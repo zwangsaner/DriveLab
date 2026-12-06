@@ -2,5 +2,15 @@
 .venv/
 **/__pycache__/
 .pytest_cache/
-work_dirs/
-scripts/
+/work_dirs/*
+!/work_dirs/panobench_metric_finetune_20261202/
+!/work_dirs/panobench_occ_lovasz_resume_20261203/
+/work_dirs/*/*
+!/work_dirs/panobench_metric_finetune_20261202/run_*.sh
+!/work_dirs/panobench_metric_finetune_20261202/panobench_*.py
+!/work_dirs/panobench_occ_lovasz_resume_20261203/run_continue.sh
+!/work_dirs/panobench_occ_lovasz_resume_20261203/to4000.py
+!/work_dirs/panobench_occ_lovasz_resume_20261203/to6000.py
+/adtask.egg-info/
+scripts/*
+!scripts/setup-cuda.sh

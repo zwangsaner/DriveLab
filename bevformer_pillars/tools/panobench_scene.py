@@ -6,10 +6,22 @@ from shapely.geometry import LineString, box
 
 from ..datasets.map_data import MAP_CLASSES, _lines
 
-BOX_EDGES = np.array([
-    [0, 3], [3, 7], [7, 4], [4, 0], [1, 2], [2, 6], [6, 5], [5, 1],
-    [0, 1], [3, 2], [7, 6], [4, 5],
-])
+BOX_EDGES = np.array(
+    [
+        [0, 3],
+        [3, 7],
+        [7, 4],
+        [4, 0],
+        [1, 2],
+        [2, 6],
+        [6, 5],
+        [5, 1],
+        [0, 1],
+        [3, 2],
+        [7, 6],
+        [4, 5],
+    ]
+)
 
 
 def voxel_faces(labels, valid, bounds):
@@ -39,7 +51,7 @@ def _gltf_xyz(xyz):
 
 
 def _rgba(color, alpha=255):
-    srgb = np.array([int(color[start:start + 2], 16) for start in (1, 3, 5)]) / 255
+    srgb = np.array([int(color[start : start + 2], 16) for start in (1, 3, 5)]) / 255
     linear = np.where(srgb <= 0.04045, srgb / 12.92, ((srgb + 0.055) / 1.055) ** 2.4)
     return np.r_[np.rint(linear * 255), alpha].astype(np.uint8)
 
@@ -51,7 +63,9 @@ def _add_lines(scene, name, lines, color):
     ends = np.cumsum([0, *lengths])
     entities = [trimesh.path.entities.Line(np.arange(start, end)) for start, end in zip(ends, ends[1:])]
     path = trimesh.path.Path3D(
-        entities=entities, vertices=_gltf_xyz(np.concatenate(lines)), process=False,
+        entities=entities,
+        vertices=_gltf_xyz(np.concatenate(lines)),
+        process=False,
         colors=np.tile(_rgba(color), (len(entities), 1)),
     )
     scene.add_geometry(path, geom_name=name)
@@ -93,10 +107,10 @@ def write_scene(output, points, boxes, vectors, labels, valid, bounds, *, palett
         faces = (offsets + [[0, 1, 2], [0, 2, 3]]).reshape(-1, 3)
         material = trimesh.visual.material.PBRMaterial(
             baseColorFactor=_rgba(occ_colors[category], alpha=155),
-            alphaMode="BLEND", doubleSided=True,
+            alphaMode="BLEND",
+            doubleSided=True,
         )
-        mesh = trimesh.Trimesh(vertices, faces, process=False,
-                              visual=trimesh.visual.TextureVisuals(material=material))
+        mesh = trimesh.Trimesh(vertices, faces, process=False, visual=trimesh.visual.TextureVisuals(material=material))
         scene.add_geometry(mesh, geom_name=f"Occupancy · {names[category]}")
 
     temporary = output.with_suffix(".tmp.glb")

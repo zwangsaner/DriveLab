@@ -18,7 +18,7 @@ dependencies = [
 ]
 
 [dependency-groups]
-dev = ["ninja", "pytest"]
+dev = ["pytest"]
 
 [tool.uv]
 package = false
@@ -28,6 +28,7 @@ no-binary-package = ["mmcv"]
 python-preference = "only-system"
 
 [tool.uv.sources]
+mmdet3d = { git = "https://github.com/zwangsaner/mmdetection3d.git", rev = "3232ff562063e3f4a16d62dc792aa0f4526d7670" }
 torch = { index = "pytorch-cu128" }
 torchvision = { index = "pytorch-cu128" }
 
@@ -53,6 +54,8 @@ requires-dist = [
 
 [tool.uv.extra-build-dependencies]
 mmcv = [{ requirement = "torch", match-runtime = true }, "setuptools<81", "ninja"]
+# The fork imports torch in setup.py while generating its dependency metadata.
+mmdet3d = ["torch==2.7.1+cu128", "setuptools<81"]
 
 [tool.uv.extra-build-variables]
 mmcv = { MMCV_WITH_OPS = "1", FORCE_CUDA = "1", TORCH_CUDA_ARCH_LIST = "8.9" }

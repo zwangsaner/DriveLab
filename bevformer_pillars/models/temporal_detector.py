@@ -1,18 +1,20 @@
 # Copyright (c) OpenMMLab. All rights reserved.
-import torch
+from collections import deque
 
-from mmdet3d.registry import MODELS
+import torch
+from mmengine.registry import MODELS
 
 from .detector import BEVFormerPillarFusion
+from .encoders.view_transform import augmented_camera_projection
 
 
-def _is_predecessor(prev, current):
+def _matches_history(prev, current, token):
     return (
         prev is not None
-        and bool(current.get("prev_sample_token"))
+        and bool(token)
         and current.get("timestamp") is not None
         and prev["scene_token"] == current["scene_token"]
-        and prev["token"] == current["prev_sample_token"]
+        and prev["token"] == token
         and prev["timestamp"] < current["timestamp"]
     )
 
@@ -21,10 +23,13 @@ def _is_predecessor(prev, current):
 class TemporalBEVFormerPillarFusion(BEVFormerPillarFusion):
     """Train on camera keyframe pairs and stream the camera BEV at prediction."""
 
-    def __init__(self, **kwargs):
+    def __init__(self, history_stride=1, **kwargs):
         super().__init__(**kwargs)
         if not self.view_transform.temporal:
             raise ValueError("Temporal fusion requires a temporal camera encoder.")
+        if history_stride < 1:
+            raise ValueError("history_stride must be at least one keyframe.")
+        self.history_stride = history_stride
         self._prev_frames = {}
 
     def reset_history(self):
@@ -43,14 +48,16 @@ class TemporalBEVFormerPillarFusion(BEVFormerPillarFusion):
         self.reset_history()
         return super()._load_from_state_dict(*args, **kwargs)
 
-    def extract_img_feat(self, imgs, metas, prev_bev=None, prev_metas=None):
+    def extract_img_feat(self, imgs, metas, prev_bev=None, prev_metas=None, *, return_memory=False):
         """Encode normalized camera views with explicit, caller-owned memory."""
+        memory_options = dict(return_memory=True) if return_memory else {}
         return self.view_transform(
             self._image_features(imgs),
             metas,
             imgs.shape[-2:],
             prev_bev=prev_bev,
             prev_metas=prev_metas,
+            **memory_options,
         )
 
     @torch.no_grad()
@@ -67,24 +74,30 @@ class TemporalBEVFormerPillarFusion(BEVFormerPillarFusion):
             for module, mode in modes:
                 module.training = mode
 
-    def _paired_history(self, inputs, metas):
+    def _paired_history(self, inputs, metas, *, needed_indices=None):
         if "prev_imgs" not in inputs:
             return {}
         indices = inputs["prev_indices"]
         previous = [metas[i]["prev_camera_meta"] for i in indices]
-        if not all(_is_predecessor(p, metas[i]) for p, i in zip(previous, indices)):
-            raise ValueError(
-                "History must be the preceding keyframe in the same scene."
-            )
-        encoded = self._encode_history(inputs["prev_imgs"], previous)
-        return {
-            i: (meta, bev) for i, meta, bev in zip(indices, previous, encoded.split(1))
-        }
+        for prev, i in zip(previous, indices):
+            meta = metas[i]
+            token = meta.get("history_sample_token", meta.get("prev_sample_token"))
+            if not _matches_history(prev, meta, token):
+                raise ValueError("History must match the sampled older keyframe in the same scene.")
+        imgs = inputs["prev_imgs"]
+        if needed_indices is not None:
+            selected = [j for j, index in enumerate(indices) if index in needed_indices]
+            if not selected:
+                return {}
+            if len(selected) < len(indices):
+                imgs = imgs[selected]
+                indices = [indices[j] for j in selected]
+                previous = [previous[j] for j in selected]
+        encoded = self._encode_history(imgs, previous)
+        return {i: (meta, bev) for i, meta, bev in zip(indices, previous, encoded.split(1))}
 
-    def extract_feat(self, batch_inputs_dict, batch_data_samples):
-        metas = [sample.metainfo for sample in batch_data_samples]
-        imgs = batch_inputs_dict["imgs"]
-        history = self._paired_history(batch_inputs_dict, metas)
+    def _camera_bev(self, image_features, metas, canvas_shape, inputs, **view_options):
+        history = self._paired_history(inputs, metas)
         prev_bev, prev_metas = None, None
         if history:
             _, encoded = next(iter(history.values()))
@@ -93,36 +106,89 @@ class TemporalBEVFormerPillarFusion(BEVFormerPillarFusion):
             for i, (meta, bev) in history.items():
                 prev_metas[i] = meta
                 prev_bev[i : i + 1] = bev
-        camera = self.extract_img_feat(imgs, metas, prev_bev, prev_metas)
-        return self._fuse_bev(camera, batch_inputs_dict)
+        return self.view_transform(
+            image_features,
+            metas,
+            canvas_shape,
+            prev_bev=prev_bev,
+            prev_metas=prev_metas,
+            **view_options,
+        )
+
+    def _plan_history(self, metas):
+        """Find cache hits before encoding caller-supplied fallback images."""
+        scenes = {meta.get("scene_token") for meta in metas} - {None, ""}
+        state = {scene: deque(self._prev_frames.get(scene, ()), maxlen=self.history_stride) for scene in scenes}
+        previous = []
+        for i, meta in enumerate(metas):
+            entries = state.get(meta.get("scene_token"))
+            if entries and not _matches_history(entries[-1][0], meta, meta.get("prev_sample_token")):
+                entries.clear()
+            history = (None, None)
+            if entries and len(entries) == self.history_stride:
+                older_meta, older_bev = entries[0]
+                if _matches_history(older_meta, meta, meta.get("history_sample_token", older_meta["token"])):
+                    history = (older_meta, older_bev)
+            previous.append(history)
+            if entries is not None and meta.get("token") and meta.get("timestamp") is not None:
+                # Refer to a frame in this batch until its BEV has been computed.
+                entries.append((meta, i))
+        return state, previous
 
     def predict(self, batch_inputs_dict, batch_data_samples, **kwargs):
         imgs = batch_inputs_dict["imgs"]
         metas = [sample.metainfo for sample in batch_data_samples]
         features = self._image_features(imgs)
-        # Keep just the active streams. Consecutive frames in the same batch
-        # see the preceding output; different scenes never share a memory slot.
-        scenes = {meta.get("scene_token") for meta in metas}
-        state = {s: entry for s, entry in self._prev_frames.items() if s in scenes}
-        supplied = self._paired_history(batch_inputs_dict, metas)
-        cameras = []
+        camera_projection = (
+            augmented_camera_projection(metas, imgs.device) if self.perspective_head is not None else None
+        )
+        state, previous = self._plan_history(metas)
+        needed_indices = {i for i, (_, memory) in enumerate(previous) if memory is None}
+        supplied = self._paired_history(batch_inputs_dict, metas, needed_indices=needed_indices)
+        cameras, memories = [], []
+        cache_unfused = getattr(self.view_transform, "cache_unfused_bev", False)
+        memory_options = dict(return_memory=True) if cache_unfused else {}
         for i, meta in enumerate(metas):
-            scene = meta.get("scene_token")
-            prev_meta, prev_bev = state.get(scene, (None, None))
-            if not _is_predecessor(prev_meta, meta):
+            prev_meta, prev_bev = previous[i]
+            if isinstance(prev_bev, int):
+                prev_bev = memories[prev_bev]
+            elif prev_bev is None:
                 prev_meta, prev_bev = supplied.get(i, (None, None))
-            bev = self.view_transform(
-                features[i : i + 1],
+            frame_features = (
+                tuple(level[i : i + 1] for level in features) if isinstance(features, tuple) else features[i : i + 1]
+            )
+            frame_options = memory_options.copy()
+            if camera_projection is not None:
+                frame_options["camera_projection"] = tuple(tensor[i : i + 1] for tensor in camera_projection)
+            encoded = self.view_transform(
+                frame_features,
                 [meta],
                 imgs.shape[-2:],
                 prev_bev=prev_bev,
                 prev_metas=[prev_meta] if prev_meta is not None else None,
+                **frame_options,
             )
+            bev, memory = encoded if cache_unfused else (encoded, encoded)
             cameras.append(bev)
-            if scene and meta.get("token") and meta.get("timestamp") is not None:
-                state[scene] = (meta, bev.detach())
-        result = self._predict_heads(
-            self._fuse_bev(torch.cat(cameras), batch_inputs_dict), batch_data_samples
+            memories.append(memory.detach())
+        bbox_kwargs, _ = self._perspective_detections(
+            features,
+            metas,
+            imgs.shape[-2:],
+            camera_projection=camera_projection,
         )
-        self._prev_frames = state
+        camera_batch = cameras[0] if len(cameras) == 1 else torch.cat(cameras)
+        result = self._predict_heads(
+            self._fuse_bev(camera_batch, batch_inputs_dict),
+            batch_data_samples,
+            **bbox_kwargs,
+        )
+        # Commit the cache only after a successful prediction.
+        self._prev_frames = {
+            scene: deque(
+                ((meta, memories[value] if isinstance(value, int) else value) for meta, value in entries),
+                maxlen=entries.maxlen,
+            )
+            for scene, entries in state.items()
+        }
         return result

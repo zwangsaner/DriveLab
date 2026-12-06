@@ -9,13 +9,12 @@ from mmengine.hooks import (
 from mmengine.optim import CosineAnnealingLR, LinearLR
 from mmengine.runner import EpochBasedTrainLoop, LogProcessor, TestLoop, ValLoop
 from mmengine.visualization import LocalVisBackend
-from projects.bevformer_pillars.engine.task_runner import BEVTaskRunner
 from torch.optim import AdamW
 
+from bevformer_pillars.engine.task_runner import BEVTaskRunner
 from mmdet3d.visualization import Det3DLocalVisualizer
 
-# The upstream head also builds registry components internally in this scope.
-default_scope = "mmdet3d"
+default_scope = "mmengine"
 runner_type = BEVTaskRunner
 
 train_cfg = dict(type=EpochBasedTrainLoop, max_epochs=20, val_interval=1)
@@ -54,6 +53,7 @@ default_hooks = dict(
     sampler_seed=dict(type=DistSamplerSeedHook),
 )
 visualizer = dict(
+    _scope_="mmdet3d",
     type=Det3DLocalVisualizer,
     name="visualizer",
     vis_backends=[dict(type=LocalVisBackend)],

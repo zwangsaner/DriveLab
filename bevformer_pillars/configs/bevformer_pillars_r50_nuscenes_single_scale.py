@@ -3,52 +3,57 @@ from mmengine.config import read_base
 from torch.nn import Identity
 
 with read_base():
-    from ._base_.bevformer_pillars import bev_channels
-    from ._base_.nuscenes_data import detection_transforms, map_target, pack_detection_inputs
-    from .bevformer_pillars_r50_nuscenes import (
+    from ._base_.bevformer_pillars import bev_channels, pretrained_checkpoints
+    from ._base_.nuscenes_data import (
+        detection_transforms,
+        map_target,
+        occ_evaluator,
+        occ_target,
+        pack_detection_inputs,
+        test_dataloader,
+        test_pipeline,
+        train_dataloader,
+        val_dataloader,
+        val_evaluator,
+    )
+
+    # MMEngine reads these fields from the loaded config.
+    from ._base_.runtime import (
+        default_hooks,
+        default_scope,
+        env_cfg,
+        load_from,
+        log_level,
+        log_processor,
+        optim_wrapper,
+        param_scheduler,
+        resume,
+        runner_type,
+        test_cfg,
+        train_cfg,
+        val_cfg,
+        visualizer,
+    )
+
+    # BEVTaskRunner uses these fields to validate the grid and apply overrides.
+    from .bev_grid import (
         bbox_voxel_size,
         bev_grid_range,
         bev_resolution,
         bev_shape,
-        default_hooks,
-        default_scope,
-        enable_occ,
-        env_cfg,
-        flashocc_head,
         grid_size,
-        load_from,
-        log_level,
-        log_processor,
-        model,
-        occ_evaluator,
-        occ_target,
-        optim_wrapper,
-        param_scheduler,
         pillar_grid_range,
         pillar_size,
         point_cloud_range,
-        pretrained,
-        pretrained_checkpoints,
         resolved_bev_grid_inputs,
-        resume,
-        runner_type,
-        test_cfg,
-        test_dataloader,
-        test_pipeline,
-        train_cfg,
-        train_dataloader,
-        val_cfg,
-        val_dataloader,
-        val_evaluator,
         validate_bev_grid,
-        visualizer,
         voxel_size,
     )
+    from .bevformer_pillars_r50_nuscenes import flashocc_head, model
 
 flashocc_head = dict(flashocc_head, in_channels=bev_channels)
 model = dict(
     model,
-    img_backbone=dict(model["img_backbone"], init_cfg=None),
     camera_pretrained=dict(model["camera_pretrained"], checkpoint=pretrained_checkpoints["camera"]["bevformer_tiny"]),
     lidar_pretrained=dict(model["lidar_pretrained"], checkpoint=pretrained_checkpoints["lidar"]),
     pts_backbone=dict(
@@ -84,4 +89,4 @@ train_dataloader = dict(
 val_evaluator = [*val_evaluator, occ_evaluator]
 test_evaluator = val_evaluator
 
-work_dir = "./work_dirs/bevformer_pillars_r50_nuscenes_single_scale"
+work_dir = "./work_dirs/bevformerv2_pillars_dla34_nuscenes_single_scale"

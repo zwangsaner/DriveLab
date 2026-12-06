@@ -6,19 +6,19 @@ import pytest
 import torch
 from PIL import Image
 
-from mmdet3d.registry import DATASETS, MODELS
 from mmdet3d.structures import Det3DDataSample, LiDARInstance3DBoxes
 from mmengine.config import Config
 from mmengine.dataset import pseudo_collate
 from mmengine.fileio import dump
+from mmengine.registry import DATASETS, MODELS
 from mmengine.structures import InstanceData, PixelData
-from projects.bevformer_pillars.datasets.nuscenes import SceneSequentialSampler
-from projects.bevformer_pillars.engine.task_runner import configure_task_data
-from projects.bevformer_pillars.models.encoders.temporal_attention import (
+from bevformer_pillars.datasets.nuscenes import SceneSequentialSampler
+from bevformer_pillars.engine.task_runner import configure_task_data
+from bevformer_pillars.models.encoders.temporal_attention import (
     align_previous_bev,
 )
-from projects.bevformer_pillars.models.pretrained import read_branch_weights
-from projects.bevformer_pillars.tests.helpers import (
+from bevformer_pillars.models.pretrained import read_branch_weights
+from bevformer_pillars.tests.helpers import (
     BASE_CONFIG,
     build_small_model,
     image_meta,
@@ -32,6 +32,16 @@ def temporal_cfg():
     )
     cfg.model.occ_head.roi_xy = None
     return cfg
+
+
+@pytest.fixture
+def legacy_temporal_cfg(temporal_cfg):
+    temporal_cfg.model.view_transform.type = (
+        "bevformer_pillars.models.encoders.view_transform.TemporalBEVFormer"
+    )
+    temporal_cfg.model.history_stride = 1
+    temporal_cfg.model.perspective_head = None
+    return temporal_cfg
 
 
 def pose(angle=0, xy=(0, 0), scale=1, flip=False):
@@ -100,9 +110,9 @@ def test_metric_warp_uses_both_poses_and_augmentations(pose_key):
     )
 
 
-def test_mixed_history_attention_is_sample_local(temporal_cfg):
+def test_mixed_history_attention_is_sample_local(legacy_temporal_cfg):
     cfg = dict(
-        temporal_cfg.model.view_transform,
+        legacy_temporal_cfg.model.view_transform,
         bev_shape=(7, 5),
         embed_dims=32,
         num_cameras=2,
@@ -132,17 +142,19 @@ def test_mixed_history_attention_is_sample_local(temporal_cfg):
     )
 
 
-def test_temporal_dataset_pairs_and_scene_sampler(temporal_cfg, tmp_path, monkeypatch):
+@pytest.mark.parametrize("lag", (1, 4))
+def test_temporal_dataset_pairs_and_scene_sampler(temporal_cfg, tmp_path, monkeypatch, lag):
     cfg = temporal_cfg
     cfg.model.bbox_head = cfg.model.map_head = None
     cfg = configure_task_data(cfg)
     leaf = cfg.train_dataloader.dataset
     assert leaf.with_det_annotations is False and leaf.filter_empty_gt is False
     frames = [
-        ("a1", "a", "a0", 2),
+        (f"a{lag}", "a", f"a{lag - 1}", lag + 1),
         ("b0", "b", "", 1),
         ("a0", "a", "", 1),
         ("b1", "b", "b0", 2),
+        *((f"a{i}", "a", f"a{i - 1}", i + 1) for i in range(1, lag)),
     ]
     rows, links = [], []
     for i, (token, scene, prev, ts) in enumerate(frames):
@@ -190,21 +202,35 @@ def test_temporal_dataset_pairs_and_scene_sampler(temporal_cfg, tmp_path, monkey
             data_prefix=dict(pts="", cam=""),
             pipeline=[image_loader, key_ego, packer],
             history_pipeline=[dict(image_loader, flip_prob=1), key_ego, history_packer],
+            history_stride=lag,
         )
     )
+    reads = []
+    get_data_info = dataset.get_data_info
+
+    def record_read(index):
+        reads.append(index)
+        return get_data_info(index)
+
+    monkeypatch.setattr(dataset, "get_data_info", record_read)
     samples = [dataset[i] for i in (2, 0)]
+    assert reads == [2, 0]
     assert samples[0]["inputs"]["prev_img"] is None
     prior = samples[1]["data_samples"].prev_camera_meta
     assert (prior["scene_token"], prior["token"], prior["timestamp"]) == ("a", "a0", 1)
     assert prior["img_aug_matrix"][0, 0, 0] < 0
     current = samples[1]["data_samples"]
+    assert current.prev_sample_token == f"a{lag - 1}"
+    if lag != 1:
+        assert current.history_sample_token == "a0"
+        assert dataset[3]["inputs"]["prev_img"] is None
     assert prior["bev_reference_sensor"] == current.bev_reference_sensor == "LIDAR_TOP"
     np.testing.assert_array_equal(prior["bev2ego"], np.eye(4))
     np.testing.assert_array_equal(current.bev2ego, np.eye(4))
     np.testing.assert_allclose(prior["ego2global"], pose(0, (1, 0)))
-    np.testing.assert_allclose(current.ego2global, pose(0, (2, 0)))
+    np.testing.assert_allclose(current.ego2global, pose(0, (lag + 1, 0)))
     np.testing.assert_allclose(prior["ego2img"][0], pose(0, (-0.2, 0))[:3])
-    np.testing.assert_allclose(current.ego2img[0], pose(0, (-0.4, 0))[:3])
+    np.testing.assert_allclose(current.ego2img[0], pose(0, (-0.2 * (lag + 1), 0))[:3])
     assert current.img_aug_matrix[0, 0, 0] > 0
     batch = MODELS.build(cfg.model.data_preprocessor)(
         pseudo_collate(samples), training=True
@@ -214,16 +240,16 @@ def test_temporal_dataset_pairs_and_scene_sampler(temporal_cfg, tmp_path, monkey
     torch.testing.assert_close(
         batch["inputs"]["prev_imgs"][0], batch["inputs"]["imgs"][0]
     )
-    for rank, indices in enumerate(([2, 0], [1, 3])):
+    for rank, indices in enumerate(([2, *range(4, len(frames)), 0], [1, 3])):
         monkeypatch.setattr(
-            "projects.bevformer_pillars.datasets.nuscenes.get_dist_info",
+            "bevformer_pillars.datasets.nuscenes.get_dist_info",
             lambda: (rank, 2),
         )
         assert list(SceneSequentialSampler(dataset)) == indices
 
 
-def test_stream_matches_explicit_encoding_and_resets(temporal_cfg):
-    model = build_small_model(temporal_cfg, 12, 8).eval()
+def test_stream_matches_explicit_encoding_and_resets(legacy_temporal_cfg):
+    model = build_small_model(legacy_temporal_cfg, 12, 8).eval()
     imgs = torch.randn(4, 2, 3, 64, 96)
     metas = [
         frame("a", "", 0),
@@ -251,7 +277,7 @@ def test_stream_matches_explicit_encoding_and_resets(temporal_cfg):
     with torch.no_grad():
         predict([0, 1, 3])
         first, second, other = calls.copy()
-        assert not model._prev_frames["one"][1].requires_grad
+        assert not model._prev_frames["one"][-1][1].requires_grad
         predict([2])
         third = calls[-1]
         handle.remove()
@@ -272,7 +298,7 @@ def test_stream_matches_explicit_encoding_and_resets(temporal_cfg):
             [sample],
             mode="predict",
         )
-        torch.testing.assert_close(model._prev_frames["one"][1], second)
+        torch.testing.assert_close(model._prev_frames["one"][-1][1], second)
         # Previous key absent, time reversed, and scene start all use the cold path.
         for changed in (
             dict(metas[1], prev_sample_token="missing"),
@@ -284,17 +310,75 @@ def test_stream_matches_explicit_encoding_and_resets(temporal_cfg):
             predict([0])
             predict([1], [changed])
             torch.testing.assert_close(
-                model._prev_frames[changed["scene_token"]][1], encode(1)
+                model._prev_frames[changed["scene_token"]][-1][1], encode(1)
             )
         model.train()
         assert not model._prev_frames
 
 
+def test_temporal_v2_fuses_sampled_raw_bev(temporal_cfg):
+    model = build_small_model(temporal_cfg, 12, 8).eval()
+    encoder = model.view_transform
+    stride = 4
+    assert model.history_stride == stride
+    imgs = torch.randn(stride + 2, 2, 3, 64, 96)
+    metas = [frame(str(i), str(i - 1) if i else "", i) for i in range(len(imgs))]
+    for i, meta in enumerate(metas):
+        meta["history_sample_token"] = str(i - stride) if i >= stride else ""
+    points = torch.tensor([[1.0, 1.0, 0.0, 0.5, 0.0]])
+    with torch.no_grad():
+        image_features = model._image_features(imgs)
+        reference = encoder(image_features[:1], metas[:1], (64, 96))
+        fused, current = encoder(
+            image_features[stride:stride+1], metas[stride:stride+1], (64, 96), reference, metas[:1], return_memory=True,
+        )
+        torch.testing.assert_close(fused, current, rtol=0, atol=0)
+        encoder.history_fusion[-1].weight.fill_(0.001)
+        calls = []
+        hook = encoder.register_forward_hook(lambda _, __, output: calls.append(output))
+        samples = [
+            Det3DDataSample(metainfo=dict(meta, prev_camera_meta=metas[i - stride]) if i >= stride else meta)
+            for i, meta in enumerate(metas)
+        ]
+        model.predict(
+            dict(
+                imgs=imgs, points=[points] * len(imgs),
+                prev_imgs=imgs[:-stride], prev_indices=list(range(stride, len(imgs))),
+            ),
+            samples,
+        )
+        assert len(calls) == len(imgs)
+        assert len(model._prev_frames["one"]) == stride
+        gap = frame("7", "6", 7)
+        gap["history_sample_token"] = "3"
+        model.predict(dict(imgs=imgs[:1], points=[points]), [Det3DDataSample(metainfo=gap)])
+        hook.remove()
+
+        for fused, raw in calls[:stride] + calls[-1:]:
+            torch.testing.assert_close(fused, raw, rtol=0, atol=0)
+        for i in range(stride, len(metas)):
+            j = i - stride
+            fused, raw = calls[i]
+            assert not torch.allclose(fused, raw)
+            explicit = encoder(image_features[i:i+1], [metas[i]], (64, 96), calls[j][1], [metas[j]])
+            torch.testing.assert_close(fused, explicit, atol=2e-5, rtol=2e-5)
+        torch.testing.assert_close(calls[stride][1], current, atol=2e-5, rtol=2e-5)
+        assert len(model._prev_frames["one"]) == 1
+
+    encoder.train()
+    hook = encoder.history_fusion.register_forward_hook(lambda *_: pytest.fail("Fusion ran without history"))
+    no_history = encoder(image_features[1:2], metas[1:2], (64, 96))
+    hook.remove()
+    no_history.mean().backward()
+    assert all(p.grad is not None and p.grad.eq(0).all() for p in encoder.history_fusion.parameters())
+
+
 def test_temporal_joint_loss_detaches_history_and_trains_current(temporal_cfg):
     model = build_small_model(temporal_cfg, 12, 8).train()
     samples = []
-    for i, meta in enumerate([frame("s", "", 0, "second"), frame("b", "a", 1)]):
+    for i, meta in enumerate([frame("s", "", 0, "second"), frame("e", "d", 4)]):
         if i:
+            meta["history_sample_token"] = "a"
             meta["prev_camera_meta"] = frame("a", "", 0)
         sample = Det3DDataSample(metainfo=meta)
         sample.gt_instances_3d = InstanceData(
@@ -314,7 +398,8 @@ def test_temporal_joint_loss_detaches_history_and_trains_current(temporal_cfg):
         samples.append(sample)
     previous = torch.randn(1, 2, 3, 64, 96, requires_grad=True)
     images = torch.randn(2, 2, 3, 64, 96, requires_grad=True)
-    before = int(model.img_backbone.bn1.num_batches_tracked)
+    stem_norm = model.img_backbone.base_layer[1]
+    before = int(stem_norm.num_batches_tracked)
     losses = model(
         dict(
             imgs=images,
@@ -328,15 +413,14 @@ def test_temporal_joint_loss_detaches_history_and_trains_current(temporal_cfg):
     sum(v for k, v in losses.items() if "loss" in k).backward()
     assert previous.grad is None and images.grad.abs().sum() > 0
     assert (
-        model.img_backbone.bn1.training
-        and int(model.img_backbone.bn1.num_batches_tracked) == before + 1
+        stem_norm.training
+        and int(stem_norm.num_batches_tracked) == before + 1
     )
     layer = model.view_transform.layers[0]
     for component in (
-        layer.self_attn.sampling_offsets,
-        layer.self_attn.attention_weights,
-        layer.self_attn.value_proj,
+        model.view_transform.history_fusion[-1],
         layer.cross_attn.offsets,
+        model.perspective_head.box_regression,
         model.bbox_head.heatmap_head,
         model.map_head.seg,
         model.occ_head.predictor,
@@ -348,9 +432,9 @@ def test_temporal_joint_loss_detaches_history_and_trains_current(temporal_cfg):
     assert not model._prev_frames
 
 
-def test_temporal_pretrained_mapping_and_config_roundtrip(temporal_cfg, tmp_path):
+def test_temporal_pretrained_mapping_and_config_roundtrip(legacy_temporal_cfg, tmp_path):
     path = tmp_path / "run.py"
-    temporal_cfg.dump(path)
+    legacy_temporal_cfg.dump(path)
     cfg = Config.fromfile(path)
     model = build_small_model(cfg, 12, 8)
     attn = model.view_transform.layers[0].self_attn

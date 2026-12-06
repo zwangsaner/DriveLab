@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from mmengine.config import read_base
-from projects.bevformer_pillars.models.heads.map_head import MapTRv2Head
+
+from bevformer_pillars.models.heads.map_head import MapTRv2Head
 
 with read_base():
     from ._base_.bevformer_pillars import model, pretrained, pretrained_checkpoints
@@ -74,4 +75,4 @@ test_dataloader = val_dataloader
 val_evaluator = [map_evaluator]
 test_evaluator = val_evaluator
 
-work_dir = "./work_dirs/bevformer_pillars_r50_nuscenes_map"
+work_dir = "./work_dirs/bevformerv2_pillars_dla34_nuscenes_map"

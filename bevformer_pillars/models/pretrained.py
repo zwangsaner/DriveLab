@@ -3,10 +3,11 @@ from collections.abc import Mapping
 from os import PathLike
 
 import torch
-from torch.nn.modules.utils import consume_prefix_in_state_dict_if_present
-
 from mmengine.logging import print_log
 from mmengine.runner import CheckpointLoader
+from torch.nn.modules.utils import consume_prefix_in_state_dict_if_present
+
+from .encoders.dla import DLA34
 
 _BEVFORMER_ENCODER = "pts_bbox_head.transformer.encoder.layers."
 _BEVFORMER_LAYERS = {
@@ -34,14 +35,8 @@ def branch_checkpoint(config, module_names):
         return None
     explicit = "prefixes" in config
     prefixes = config["prefixes"] if explicit else dict.fromkeys(module_names)
-    if (
-        not isinstance(prefixes, Mapping)
-        or not prefixes
-        or set(prefixes).difference(module_names)
-    ):
-        raise ValueError(
-            f"Expected checkpoint targets from {module_names}, got {prefixes}"
-        )
+    if not isinstance(prefixes, Mapping) or not prefixes or set(prefixes).difference(module_names):
+        raise ValueError(f"Expected checkpoint targets from {module_names}, got {prefixes}")
     if explicit and not all(isinstance(p, str) for p in prefixes.values()):
         raise ValueError("Checkpoint prefixes must be strings.")
     return dict(
@@ -83,9 +78,7 @@ def _bevformer_view_keys(module):
             ):
                 continue
             for param in ("weight", "bias"):
-                keys[f"layers.{i}.{target}.{param}"] = (
-                    f"{_BEVFORMER_ENCODER}{i}.{source}.{param}"
-                )
+                keys[f"layers.{i}.{target}.{param}"] = f"{_BEVFORMER_ENCODER}{i}.{source}.{param}"
     return keys
 
 
@@ -100,7 +93,10 @@ def _source_keys(target, module, names, prefix, state, bevformer):
     candidates = _SOURCE_PREFIXES.get(target, (target,))
     for candidate in (prefix,) if prefix is not None else candidates:
         base = candidate.rstrip(".")
-        keys = {n: f"{base}.{n}" if base else n for n in names}
+        base = f"{base}." if base else ""
+        keys = {name: base + name for name in names}
+        if isinstance(module, DLA34):
+            keys = {name: key if key in state else base + module.imagenet_key(name) for name, key in keys.items()}
         if prefix is not None or any(k in state for k in keys.values()):
             return keys
     return {}
@@ -125,14 +121,10 @@ def read_branch_weights(model, checkpoint, prefixes, strict=True):
             if key not in state:
                 # Older torchvision BatchNorm checkpoints omit this counter.
                 if strict and not name.endswith(".num_batches_tracked"):
-                    raise KeyError(
-                        f"{checkpoint} is missing {key or name} for {target}.{name}"
-                    )
+                    raise KeyError(f"{checkpoint} is missing {key or name} for {target}.{name}")
                 continue
             value = state[key]
-            shape = (
-                tuple(value.shape) if torch.is_tensor(value) else type(value).__name__
-            )
+            shape = tuple(value.shape) if torch.is_tensor(value) else type(value).__name__
             expected_shape = tuple(expected.shape)
             if shape != expected_shape:
                 detail = f"{key} has {shape}, expected {expected_shape}"
@@ -143,20 +135,11 @@ def read_branch_weights(model, checkpoint, prefixes, strict=True):
             tensors[name] = value
         if tensors:
             selected[target] = tensors
-            has_parameters = has_parameters or any(
-                name in tensors for name, _ in module.named_parameters()
-            )
-        message = (
-            f"Matched {len(tensors)}/{len(current)} tensors for "
-            f"{target} from {checkpoint}"
-        )
+            has_parameters = has_parameters or any(name in tensors for name, _ in module.named_parameters())
+        message = f"Matched {len(tensors)}/{len(current)} tensors for {target} from {checkpoint}"
         if mismatches:
-            message += f". Skipped {len(mismatches)} incompatible shapes: " + ", ".join(
-                mismatches[:3]
-            )
+            message += f". Skipped {len(mismatches)} incompatible shapes: " + ", ".join(mismatches[:3])
         print_log(message, logger="current")
     if not has_parameters:
-        raise ValueError(
-            f"No matching parameters for {tuple(prefixes)} in {checkpoint}"
-        )
+        raise ValueError(f"No matching parameters for {tuple(prefixes)} in {checkpoint}")
     return selected

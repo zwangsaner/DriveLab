@@ -52,7 +52,6 @@ dependencies = [
 
 [package.dev-dependencies]
 dev = [
-    { name = "ninja" },
     { name = "pytest" },
 ]
 
@@ -60,7 +59,7 @@ dev = [
 requires-dist = [
     { name = "mmcv", specifier = "==2.1.0" },
     { name = "mmdet", specifier = "==3.3.0" },
-    { name = "mmdet3d", specifier = "==1.4.0" },
+    { name = "mmdet3d", git = "https://github.com/zwangsaner/mmdetection3d.git?rev=3232ff562063e3f4a16d62dc792aa0f4526d7670" },
     { name = "mmengine", specifier = "==0.11.0rc3" },
     { name = "numpy", specifier = "<2" },
     { name = "opencv-python" },
@@ -73,10 +72,7 @@ requires-dist = [
 ]
 
 [package.metadata.requires-dev]
-dev = [
-    { name = "ninja" },
-    { name = "pytest" },
-]
+dev = [{ name = "pytest" }]
 
 [[package]]
 name = "annotated-types"
@@ -1192,7 +1188,7 @@ wheels = [
 [[package]]
 name = "mmdet3d"
 version = "1.4.0"
-source = { registry = "https://pypi.org/simple" }
+source = { git = "https://github.com/zwangsaner/mmdetection3d.git?rev=3232ff562063e3f4a16d62dc792aa0f4526d7670#3232ff562063e3f4a16d62dc792aa0f4526d7670" }
 dependencies = [
     { name = "lyft-dataset-sdk" },
     { name = "networkx" },
@@ -1204,10 +1200,6 @@ dependencies = [
     { name = "scikit-image" },
     { name = "tensorboard" },
     { name = "trimesh" },
-]
-sdist = { url = "https://files.pythonhosted.org/packages/13/86/8677e0b43f27d569ca52e259f5a1dd6c4165f1554b24392a364ffe9d73c9/mmdet3d-1.4.0.tar.gz", hash = "sha256:2c76b591edb65c3009265c9c308646ccee2ca31375b1dd3f27bd3773621c333d", size = 634449, upload-time = "2024-01-08T07:53:32.749Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/68/e2/09b0e2c59924d408ec5c2ff721358f01a974f062463246df339e7c9e2266/mmdet3d-1.4.0-py3-none-any.whl", hash = "sha256:ef5fc90ee2defff21ee76d45ef0adb8cf719ae1f19b111d0595ac0d978c5fdda", size = 1029001, upload-time = "2024-01-08T07:53:29.595Z" },
 ]
 
 [[package]]
@@ -1335,16 +1327,6 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/dc/76/3af777226b63a5e64a6b36b1ec5855c14e2b94a37096d4760e595fc43511/networkx-3.7.tar.gz", hash = "sha256:fd77a511bd90f39f3d016351345b52cf5319b813bdca01de3f755d3cca62e96a", size = 1866482, upload-time = "2026-09-21T16:45:16.974Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/7e/cd/fe58041e9011f307c490e3e17dd48cc516448f7c698a3f2d9d9d65d7e6a8/networkx-3.7-py3-none-any.whl", hash = "sha256:e3fd2c13a7814cee3746340d8d7f8598a67f16a58bf47fb7f8793fab6efca1b0", size = 2142205, upload-time = "2026-09-21T16:45:14.609Z" },
-]
-
-[[package]]
-name = "ninja"
-version = "1.13.2"
-source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/ac/92/410b7917d16ab54c04b05cc32b9284803671d91cf79d33be6009c28d4ea8/ninja-1.13.2.tar.gz", hash = "sha256:525bfa3fc88aa30a4467df270fd5be6f9fcae8061d54d4df74ea1dc5abd5a975", size = 243739, upload-time = "2026-08-30T15:49:51.897Z" }
-wheels = [
-    { url = "https://files.pythonhosted.org/packages/6e/53/ebfed7b689c338dd8ebeec9c0730c8d56821292f14e2536e5f3ef1a05744/ninja-1.13.2-py3-none-manylinux2014_x86_64.manylinux_2_17_x86_64.whl", hash = "sha256:65a24341b5ac09fcadcc37082660be40a94174e51a937fabf6e2cae26225fa2c", size = 183365, upload-time = "2026-08-30T15:49:34.53Z" },
-    { url = "https://files.pythonhosted.org/packages/f5/5f/c511f2952f94ab2966d60edd9c34e744ea32f2724b1184b62270bde55b3a/ninja-1.13.2-py3-none-musllinux_1_2_x86_64.whl", hash = "sha256:915bd482c4be41c75120fd67a22e0bb3f0fbb3bbc5f95b89787deadd59e27ef2", size = 544460, upload-time = "2026-08-30T15:49:46.29Z" },
 ]
 
 [[package]]

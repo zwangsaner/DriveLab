@@ -17,29 +17,19 @@ def align_previous_bev(prev_bev, prev_metas, metas, ref_xy, bev_shape, bounds):
     """Sample a previous [B,C,X,Y] BEV at current cell centres on z=0."""
     nx, ny = bev_shape
     batch = len(metas)
-    if (
-        prev_bev.ndim != 4
-        or prev_bev.shape[0] != batch
-        or prev_bev.shape[2:] != (nx, ny)
-    ):
+    if prev_bev.ndim != 4 or prev_bev.shape[0] != batch or prev_bev.shape[2:] != (nx, ny):
         raise ValueError("prev_bev must match the current [B,C,X,Y] grid.")
     if len(prev_metas) != batch:
         raise ValueError("Expected one previous pose or None per sample.")
 
     def global_from_augmented(meta):
-        bev_to_global = np.asarray(
-            meta["ego2global"], dtype=np.float64
-        ) @ keyframe_bev2ego(meta)
-        return bev_to_global @ np.linalg.inv(
-            np.asarray(meta["lidar_aug_matrix"], dtype=np.float64)
-        )
+        bev_to_global = np.asarray(meta["ego2global"], dtype=np.float64) @ keyframe_bev2ego(meta)
+        return bev_to_global @ np.linalg.inv(np.asarray(meta["lidar_aug_matrix"], dtype=np.float64))
 
     # Subtract global poses in float64 before moving the small relative transform
     # to the accelerator. The sampling grid maps current positions to the source.
     transforms = [
-        np.linalg.solve(global_from_augmented(prev), global_from_augmented(cur))
-        if prev is not None
-        else np.eye(4)
+        np.linalg.solve(global_from_augmented(prev), global_from_augmented(cur)) if prev is not None else np.eye(4)
         for prev, cur in zip(prev_metas, metas)
     ]
     with torch.autocast(prev_bev.device.type, enabled=False):
@@ -76,10 +66,7 @@ class TemporalSelfAttention(nn.Module):
         angles = torch.arange(heads) * (2 * math.pi / heads)
         directions = torch.stack((angles.cos(), angles.sin()), dim=-1)
         directions /= directions.abs().amax(-1, keepdim=True)
-        rings = (
-            directions[:, None, None, :]
-            * torch.arange(1, points + 1)[None, None, :, None]
-        )
+        rings = directions[:, None, None, :] * torch.arange(1, points + 1)[None, None, :, None]
         with torch.no_grad():
             self.sampling_offsets.weight.zero_()
             self.sampling_offsets.bias.copy_(rings.expand(-1, 2, -1, -1).reshape(-1))
@@ -100,30 +87,18 @@ class TemporalSelfAttention(nn.Module):
         pair = torch.cat((previous, query + pos), dim=-1)
         values = self.value_proj(torch.stack((previous, current), dim=1))
         values = values.reshape(2 * batch, cells, self.heads, channels // self.heads)
-        offsets = self.sampling_offsets(pair).reshape(
-            batch, cells, self.heads, 2, self.points, 2
-        )
+        offsets = self.sampling_offsets(pair).reshape(batch, cells, self.heads, 2, self.points, 2)
         offsets = offsets.permute(0, 3, 1, 2, 4, 5)
-        weights = self.attention_weights(pair).reshape(
-            batch, cells, self.heads, 2, self.points
-        )
+        weights = self.attention_weights(pair).reshape(batch, cells, self.heads, 2, self.points)
         weights = weights.float().softmax(-1).permute(0, 3, 1, 2, 4)
-        weights = weights.reshape(
-            2 * batch, cells, self.heads, 1, self.points
-        ).contiguous()
+        weights = weights.reshape(2 * batch, cells, self.heads, 1, self.points).contiguous()
         centres = ref_xy[:, None, :, :, None, :]
         locations = centres + offsets.float() / shapes[0].flip(0)
-        locations = locations.reshape(
-            2 * batch, cells, self.heads, 1, self.points, 2
-        ).contiguous()
+        locations = locations.reshape(2 * batch, cells, self.heads, 1, self.points, 2).contiguous()
         values = values.float().contiguous()
         if values.is_cuda:
-            sampled = MultiScaleDeformableAttnFunction.apply(
-                values, shapes, shapes.new_zeros(1), locations, weights, 1
-            )
+            sampled = MultiScaleDeformableAttnFunction.apply(values, shapes, shapes.new_zeros(1), locations, weights, 1)
         else:
-            sampled = multi_scale_deformable_attn_pytorch(
-                values, shapes, locations, weights
-            )
+            sampled = multi_scale_deformable_attn_pytorch(values, shapes, locations, weights)
         update = sampled.reshape(batch, 2, cells, channels).mean(1)
         return query + self.dropout(self.output_proj(update.to(query.dtype)))

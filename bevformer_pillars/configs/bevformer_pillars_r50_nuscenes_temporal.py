@@ -1,17 +1,18 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from mmengine.config import read_base
-from projects.bevformer_pillars.datasets.map_data import PackMapDetInputs
-from projects.bevformer_pillars.datasets.nuscenes import (
+
+from bevformer_pillars.datasets.nuscenes import (
     SceneSequentialSampler,
     TemporalDet3DDataPreprocessor,
     TemporalNuScenesDataset,
 )
-from projects.bevformer_pillars.models.encoders.view_transform import (
-    TemporalBEVFormer,
+from bevformer_pillars.models.encoders.view_transform import (
+    TemporalBEVFormerV2,
 )
-from projects.bevformer_pillars.models.temporal_detector import (
+from bevformer_pillars.models.temporal_detector import (
     TemporalBEVFormerPillarFusion,
 )
+from mmdet3d.datasets.transforms import Pack3DDetInputs
 
 with read_base():
     from ._base_.nuscenes_data import (
@@ -28,7 +29,6 @@ with read_base():
         bev_shape,
         default_hooks,
         default_scope,
-        enable_occ,
         env_cfg,
         flashocc_head,
         grid_size,
@@ -43,7 +43,6 @@ with read_base():
         pillar_grid_range,
         pillar_size,
         point_cloud_range,
-        pretrained,
         pretrained_checkpoints,
         resolved_bev_grid_inputs,
         resume,
@@ -62,42 +61,59 @@ with read_base():
         voxel_size,
     )
 
+history_stride = 4  # nuScenes keyframes are sampled at 2 Hz.
 model = dict(
     model,
     type=TemporalBEVFormerPillarFusion,
-    view_transform=dict(model["view_transform"], type=TemporalBEVFormer),
-    data_preprocessor=dict(model["data_preprocessor"], type=TemporalDet3DDataPreprocessor),
+    view_transform=dict(model["view_transform"], type=TemporalBEVFormerV2),
+    data_preprocessor=dict(model["data_preprocessor"], _scope_="mmengine", type=TemporalDet3DDataPreprocessor),
+    history_stride=history_stride,
 )
 
-# Shuffled anchors carry exactly one predecessor's cameras and calibration.
+# Shuffled anchors carry the sampled history frame's cameras and calibration.
 # The normal pipeline supplies all three targets for the current frame only.
 history_pipeline = [
     load_train_images,
     to_key_ego,
     dict(
-        type=PackMapDetInputs,
+        _scope_="mmdet3d",
+        type=Pack3DDetInputs,
         keys=["img"],
         meta_keys=(*meta_keys, "scene_token"),
     ),
 ]
-dataset = dict(dataset, type=TemporalNuScenesDataset, metadata_version=nuscenes_version)
+dataset = dict(
+    dataset,
+    _scope_="mmengine",
+    type=TemporalNuScenesDataset,
+    metadata_version=nuscenes_version,
+    history_stride=history_stride,
+)
 train_dataloader = dict(
     train_dataloader,
     dataset=dict(
         train_dataloader["dataset"],
         dataset=dict(
             train_dataloader["dataset"]["dataset"],
+            _scope_="mmengine",
             type=TemporalNuScenesDataset,
             metadata_version=nuscenes_version,
+            history_stride=history_stride,
             history_pipeline=history_pipeline,
         ),
     ),
 )
 val_dataloader = dict(
     val_dataloader,
-    dataset=dict(val_dataloader["dataset"], type=TemporalNuScenesDataset, metadata_version=nuscenes_version),
+    dataset=dict(
+        val_dataloader["dataset"],
+        _scope_="mmengine",
+        type=TemporalNuScenesDataset,
+        metadata_version=nuscenes_version,
+        history_stride=history_stride,
+    ),
     sampler=dict(type=SceneSequentialSampler),
 )
 test_dataloader = val_dataloader
 
-work_dir = "./work_dirs/bevformer_pillars_r50_nuscenes_temporal"
+work_dir = "./work_dirs/bevformerv2_pillars_dla34_nuscenes_temporal"

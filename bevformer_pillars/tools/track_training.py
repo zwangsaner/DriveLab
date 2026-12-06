@@ -34,9 +34,7 @@ def _finite(value):
 def select_metrics(row, batch_size):
     scalars = {key.removeprefix("train/").removeprefix("val/"): value for key, value in row.items()}
     if any(key in scalars for key in VALIDATION_METRICS):
-        return {
-            name: scalars[key] for key, name in VALIDATION_METRICS.items() if _finite(scalars.get(key))
-        }, True
+        return {name: scalars[key] for key, name in VALIDATION_METRICS.items() if _finite(scalars.get(key))}, True
 
     losses = {"det": [], "map": [], "occ": []}
     for key, value in scalars.items():
@@ -76,18 +74,30 @@ def _read_rows(path, follow):
                 yield json.loads(line)
 
 
-def _preview(args, epoch):
+def _preview(args, index):
     config = args.preview_config
-    checkpoint = config.parent / f"epoch_{epoch}.pth"
+    name = f"{args.preview_unit}_{index}"
+    checkpoint = config.parent / f"{name}.pth"
     if not checkpoint.is_file():
         return None
-    output = config.parent / "3d_previews" / f"epoch_{epoch}"
+    output = config.parent / "3d_previews" / name
     if any(not (output / filename).is_file() for filename in SCENE_FILES.values()):
+        model_python = args.model_python
+        if model_python.parent != Path("."):
+            model_python = model_python.absolute()
         subprocess.run(
             [
-                args.model_python, Path(__file__).with_name("render_panobench.py"),
-                config, checkpoint, output, "--object3d", "--index", str(args.preview_index),
+                model_python,
+                "-m",
+                "bevformer_pillars.tools.render_panobench",
+                config.absolute(),
+                checkpoint.absolute(),
+                output.absolute(),
+                "--object3d",
+                "--index",
+                str(args.preview_index),
             ],
+            cwd=Path(__file__).resolve().parents[2],
             check=True,
         )
     return output
@@ -102,8 +112,14 @@ def _scene_media(trackio, directory, caption, keys):
 
 def _start_run(trackio, args, config=None):
     return trackio.init(
-        project=args.project, name=args.name, config=config, resume="allow", embed=False,
-        auto_log_cpu=False, auto_log_gpu=False, capture_console=False,
+        project=args.project,
+        name=args.name,
+        config=config,
+        resume="allow",
+        embed=False,
+        auto_log_cpu=False,
+        auto_log_gpu=False,
+        capture_console=False,
     )
 
 
@@ -114,11 +130,15 @@ def _mirror(trackio, args):
     lock_key = hashlib.sha256(f"{args.project}/{args.name}".encode()).hexdigest()
     with (args.store / f".{lock_key}.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        run = _start_run(trackio, args, config={
-            "batch_size": args.batch_size,
-            "gradient_accumulation": args.accumulation,
-            "effective_batch_size": args.batch_size * args.accumulation,
-        })
+        run = _start_run(
+            trackio,
+            args,
+            config={
+                "batch_size": args.batch_size,
+                "gradient_accumulation": args.accumulation,
+                "effective_batch_size": args.batch_size * args.accumulation,
+            },
+        )
         try:
             logged = {
                 (row["step"], key)
@@ -130,7 +150,7 @@ def _mirror(trackio, args):
             for row in _read_rows(args.scalars, args.follow):
                 metrics, validation = select_metrics(row, args.batch_size)
                 step = row["step"]
-                epoch = step
+                validation_index = step
                 if validation:
                     if args.iters_per_epoch:
                         step *= args.iters_per_epoch
@@ -143,11 +163,12 @@ def _mirror(trackio, args):
                     logged.update((step, key) for key in pending)
                 scene_keys = [key for key in SCENE_FILES if (step, key) not in logged]
                 if validation and args.preview_config and scene_keys:
+                    caption = f"{args.preview_unit.title()} {validation_index}"
                     try:
-                        directory = _preview(args, epoch)
-                        media = _scene_media(trackio, directory, f"Epoch {epoch}", scene_keys) if directory else {}
+                        directory = _preview(args, validation_index)
+                        media = _scene_media(trackio, directory, caption, scene_keys) if directory else {}
                     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
-                        print(f"Could not render the epoch {epoch} preview: {exc}", file=sys.stderr)
+                        print(f"Could not render the {caption} preview: {exc}", file=sys.stderr)
                     else:
                         if media:
                             run.log(media, step=step)
@@ -172,7 +193,13 @@ def main():
     mirror.add_argument("--accumulation", type=int, default=1)
     mirror.add_argument("--iters-per-epoch", type=int, help="Align epoch-numbered validation rows to training steps")
     mirror.add_argument("--follow", action="store_true")
-    mirror.add_argument("--preview-config", type=Path, help="Saved training config beside epoch checkpoints")
+    mirror.add_argument("--preview-config", type=Path, help="Saved training config beside the checkpoints")
+    mirror.add_argument(
+        "--preview-unit",
+        choices=("epoch", "iter"),
+        default="epoch",
+        help="Checkpoint interval unit used by the training loop",
+    )
     mirror.add_argument("--model-python", type=Path, default=Path(".venv/bin/python"))
     mirror.add_argument("--preview-index", type=int, default=0)
     show = commands.add_parser("show", help="Launch the dashboard on localhost")
@@ -198,8 +225,14 @@ def main():
     signal.signal(signal.SIGTERM, _interrupt)
     if args.command == "show":
         os.environ.setdefault("TRACKIO_PLOT_ORDER", "train/*,val/*,optim/*,perf/*")
-        trackio.show(project=args.project, host="127.0.0.1", server_port=args.port,
-                     share=False, open_browser=False, block_thread=True)
+        trackio.show(
+            project=args.project,
+            host="127.0.0.1",
+            server_port=args.port,
+            share=False,
+            open_browser=False,
+            block_thread=True,
+        )
     elif args.command in ("image", "scene"):
         run = _start_run(trackio, args)
         try:

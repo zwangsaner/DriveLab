@@ -6,6 +6,7 @@ import numpy as np
 import torch
 from mmcv.transforms import BaseTransform
 from mmengine.fileio import load
+from mmengine.registry import TRANSFORMS
 from mmengine.structures import InstanceData, PixelData
 from shapely.affinity import affine_transform
 from shapely.geometry import LineString, Polygon, box
@@ -13,7 +14,6 @@ from shapely.ops import linemerge, unary_union
 from shapely.strtree import STRtree
 
 from mmdet3d.datasets.transforms import Pack3DDetInputs
-from mmdet3d.registry import TRANSFORMS
 
 from ..geometry.frames import keyframe_bev2ego
 from ..geometry.grid import cell_indices, metric_axis

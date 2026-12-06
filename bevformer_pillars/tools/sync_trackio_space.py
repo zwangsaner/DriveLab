@@ -22,7 +22,7 @@ from trackio.utils import canonical_project_name
 def _bundle_frontend_scripts(entry, code):
     # The private Space must be able to render a 3D preview without fetching
     # more JavaScript module chunks after the dashboard has loaded.
-    preload = b'TG=function(t,n,r){'
+    preload = b"TG=function(t,n,r){"
     if code.count(preload) != 1:
         raise ValueError("The installed Trackio frontend changed its module preload helper")
     code = code.replace(preload, preload + b'n=n?.filter(path=>path.endsWith(".css"));')
@@ -33,9 +33,19 @@ def _bundle_frontend_scripts(entry, code):
         output = Path(temporary) / "trackio.js"
         subprocess.run(
             [
-                "npm", "exec", "--yes", "--package=esbuild@0.25.12", "--", "esbuild",
-                str(assets / entry.name), "--bundle", "--minify", "--format=esm",
-                "--platform=browser", "--target=es2022", f"--outfile={output}",
+                "npm",
+                "exec",
+                "--yes",
+                "--package=esbuild@0.25.12",
+                "--",
+                "esbuild",
+                str(assets / entry.name),
+                "--bundle",
+                "--minify",
+                "--format=esm",
+                "--platform=browser",
+                "--target=es2022",
+                f"--outfile={output}",
             ],
             cwd=temporary,
             check=True,
@@ -52,7 +62,10 @@ def _frontend(project):
     if code.count(original) != 1:
         raise ValueError("The installed Trackio frontend changed its static data URL helper")
     # Keep both the Parquet and GLB requests on the private Space's origin.
-    code = code.replace(original, b'function xs(e){if(Fn.data_base)return new URL(e,location.origin+Fn.data_base).href;return Fn.bucket_id?')
+    code = code.replace(
+        original,
+        b"function xs(e){if(Fn.data_base)return new URL(e,location.origin+Fn.data_base).href;return Fn.bucket_id?",
+    )
     config = dict(mode="static", project=project, private=True, version=trackio.__version__, data_base="/snapshot/")
     files = {"config.json": (json.dumps(config) + "\n").encode()}
     for file in frontend.rglob("*"):
@@ -125,7 +138,9 @@ def _sync(args):
         export = root / "export"
         SQLiteStorage.export_for_static_space(args.project, export, db_path_override=database)
         files = _frontend(args.project) if args.refresh_frontend or not state else {}
-        files.update({f"snapshot/{file.relative_to(export).as_posix()}": file for file in export.rglob("*") if file.is_file()})
+        files.update(
+            {f"snapshot/{file.relative_to(export).as_posix()}": file for file in export.rglob("*") if file.is_file()}
+        )
         previous_media = set(state.get("media", ()))
         changed_media = {name: path for name, path in media.items() if name not in previous_media}
         files.update(changed_media)
@@ -136,7 +151,9 @@ def _sync(args):
             commit_message=f"Sync Trackio through metric row {position[0]}",
             operations=[CommitOperationAdd(name, path) for name, path in files.items()],
         )
-        state = dict(destination=destination, position=position, media=sorted(previous_media.union(media)), commit=commit.oid)
+        state = dict(
+            destination=destination, position=position, media=sorted(previous_media.union(media)), commit=commit.oid
+        )
         next_state = state_path.with_suffix(".tmp")
         next_state.write_text(json.dumps(state) + "\n", encoding="utf-8")
         next_state.replace(state_path)

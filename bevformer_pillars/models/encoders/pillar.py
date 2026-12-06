@@ -1,9 +1,8 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import numpy as np
 import torch
+from mmengine.registry import MODELS
 from torch import nn
-
-from mmdet3d.registry import MODELS
 
 from ...geometry.grid import cell_indices, metric_axis
 
@@ -110,6 +109,89 @@ class PointToPillars(nn.Module):
         if len(samples) == 1:
             return samples[0]
         return tuple(torch.cat(parts) for parts in zip(*samples))
+
+
+class _KeyframePointGrid(nn.Module):
+    def __init__(self, bev_range, bev_shape):
+        super().__init__()
+        self.bev_shape = tuple(bev_shape)
+        self.z_min, self.z_max = bev_range[2], bev_range[5]
+        self.register_buffer(
+            "x_edges", torch.from_numpy(metric_axis(bev_range[0], bev_shape[0], upper=bev_range[3])),
+            persistent=False,
+        )
+        self.register_buffer(
+            "y_edges", torch.from_numpy(metric_axis(bev_range[1], bev_shape[1], upper=bev_range[4])),
+            persistent=False,
+        )
+
+    def _keyframe_heights(self, features, counts, coords):
+        if features.shape[-1] < 5:
+            raise ValueError("LiDAR height guidance requires the point time lag in channel 4.")
+        slots = torch.arange(features.shape[1], device=features.device)
+        keyframe = (slots < counts[:, None]) & (features[..., 4] == 0)
+        pillar, slot = keyframe.nonzero(as_tuple=True)
+        xyz = features[pillar, slot, :3].float()
+        x, y = cell_indices(xyz[:, :2], (self.x_edges, self.y_edges)).unbind(-1)
+        nx, ny = self.bev_shape
+        z = xyz[:, 2]
+        valid = (x >= 0) & (x < nx) & (y >= 0) & (y < ny) & (z >= self.z_min) & (z < self.z_max)
+        cells = (coords[pillar, 0].long() * ny + y.clamp(0, ny - 1)) * nx + x.clamp(0, nx - 1)
+        return cells, z, valid
+
+
+class KeyframeHeightPrior(_KeyframePointGrid):
+    """Build a logit bias for each camera BEV query and reference height."""
+
+    def __init__(self, bev_range, bev_shape, weight):
+        super().__init__(bev_range, bev_shape)
+        self.weight = weight
+
+    @torch.no_grad()
+    def forward(self, features, counts, coords, batch_size, reference_heights):
+        cells, z, valid = self._keyframe_heights(features, counts, coords)
+        nx, ny = self.bev_shape
+        heights = reference_heights.float()
+        pitch = (self.z_max - self.z_min) / heights.numel()
+        support = (1 - (z[:, None] - heights).abs() / pitch).clamp_min_(0)
+        support.masked_fill_(~valid[:, None], 0)
+
+        # Max support preserves the evidence if missing sweeps repeat keyframe points.
+        evidence = support.new_zeros((batch_size * ny * nx, heights.numel()))
+        evidence.scatter_reduce_(0, cells[:, None].expand_as(support), support, reduce="amax")
+        evidence = evidence.reshape(batch_size, ny * nx, heights.numel())
+        evidence = evidence / evidence.sum(dim=-1, keepdim=True).clamp_min(1)
+        return torch.log1p(self.weight * evidence)
+
+
+class KeyframeHeightOffsets(_KeyframePointGrid):
+    """Move each reference height toward the return midpoint in its height band."""
+
+    def __init__(self, bev_range, bev_shape, max_offset):
+        super().__init__(bev_range, bev_shape)
+        self.max_offset = max_offset
+
+    @torch.no_grad()
+    def forward(self, features, counts, coords, batch_size, reference_heights):
+        cells, z, valid = self._keyframe_heights(features, counts, coords)
+        nx, ny = self.bev_shape
+        heights = reference_heights.float()
+        num_heights = heights.numel()
+        pitch = (self.z_max - self.z_min) / num_heights
+        band = ((z - self.z_min) / pitch).floor().long().clamp_(0, num_heights - 1)
+        indices = cells * num_heights + band
+        size = batch_size * ny * nx * num_heights
+        # Interval endpoints are invariant to padding that repeats keyframe returns.
+        low = z.new_full((size,), float("inf"))
+        high = z.new_full((size,), -float("inf"))
+        low.scatter_reduce_(0, indices, z.masked_fill(~valid, float("inf")), reduce="amin")
+        high.scatter_reduce_(0, indices, z.masked_fill(~valid, -float("inf")), reduce="amax")
+        low = low.reshape(batch_size, ny * nx, num_heights)
+        high = high.reshape_as(low)
+        observed = low <= high
+        midpoint = torch.where(observed, (low + high) * 0.5, heights)
+        limit = min(self.max_offset, 0.5 * pitch)
+        return (midpoint - heights).clamp_(-limit, limit)
 
 
 class PillarAreaPool(nn.Module):

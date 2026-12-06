@@ -2,14 +2,15 @@
 from copy import deepcopy
 
 import numpy as np
+import pytest
 import torch
 
-from mmdet3d.registry import MODELS, TASK_UTILS
+from mmengine.registry import MODELS, TASK_UTILS
 from mmdet3d.structures import LiDARInstance3DBoxes, LiDARPoints
 from mmengine.dataset import Compose
-from projects.bevformer_pillars import PointToPillars
-from projects.bevformer_pillars.datasets.transforms import FilterLidarRange
-from projects.bevformer_pillars.models.encoders.pillar import PillarAreaPool
+from bevformer_pillars import PointToPillars
+from bevformer_pillars.datasets.transforms import FilterLidarRange
+from bevformer_pillars.models.encoders.pillar import PillarAreaPool
 
 
 def test_roi_in_training_pillars_and_decoded_boxes(cfg):
@@ -123,24 +124,11 @@ def test_xy_packing_preserves_height_and_point_order():
     assert counts.numel() == 0
 
 
-def test_legacy_single_height_config_uses_xy_pillars(cfg):
+def test_detector_requires_explicit_pillar_layer(cfg):
     config = deepcopy(cfg.model)
-    grouping = config.pop("pillar_layer")
-    config.data_preprocessor.update(
-        voxel=True,
-        voxel_type="hard",
-        voxel_layer=dict(
-            voxel_size=config.pts_voxel_encoder.voxel_size,
-            point_cloud_range=grouping.point_cloud_range,
-            max_num_points=grouping.max_points_per_pillar,
-            max_voxels=grouping.max_pillars,
-        ),
-    )
-    model = MODELS.build(config)
-    assert isinstance(model.pillar_layer, PointToPillars)
-    assert model.pillar_layer.grid_shape == (368, 200)
-    assert not model.data_preprocessor.voxel
-    assert not hasattr(model.data_preprocessor, "voxel_layer")
+    config.pop("pillar_layer")
+    with pytest.raises(TypeError, match="pillar_layer"):
+        MODELS.build(config)
 
 
 def test_fractional_pillar_footprint_and_front_boundary(cfg):

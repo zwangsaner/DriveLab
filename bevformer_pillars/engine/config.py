@@ -4,9 +4,7 @@
 
 def with_pretrained_checkpoints(model, camera, lidar):
     model = model.copy()
-    backbone = model["img_backbone"].copy()
-    backbone["init_cfg"] = None
-    model["img_backbone"] = backbone
+    # A transfer of BEV encoder weights can still need the backbone's own initialization.
     for name, checkpoint in (("camera_pretrained", camera), ("lidar_pretrained", lidar)):
         branch = model.get(name)
         options = branch.copy() if isinstance(branch, dict) else {}

@@ -4,14 +4,36 @@ import pytest
 import torch
 
 from mmengine.structures import BaseDataElement
-from projects.bevformer_pillars.datasets.occ_data import LoadOcc3D
-from projects.bevformer_pillars.datasets.transforms import ToKeyEgo
-from projects.bevformer_pillars.evaluation.occ_metric import Occ3DMetric
-from projects.bevformer_pillars.geometry.occ_grid import occupancy_window
-from projects.bevformer_pillars.models.encoders.view_transform import (
+from bevformer_pillars.datasets.occ_data import LoadOcc3D
+from bevformer_pillars.datasets.transforms import ToKeyEgo
+from bevformer_pillars.evaluation.occ_metric import Occ3DMetric
+from bevformer_pillars.geometry.occ_grid import occupancy_window
+from bevformer_pillars.models.encoders.view_transform import (
     project_reference_points,
 )
-from projects.bevformer_pillars.models.heads.occ_head import FlashOCCHead2D
+from bevformer_pillars.models.heads.occ_head import FlashOCCHead2D
+
+
+@pytest.mark.parametrize("dtype", (torch.float32, torch.float16))
+def test_flashocc_rms_accepts_old_weights_and_bounds_large_hidden_values(dtype):
+    legacy = FlashOCCHead2D(in_channels=2, hidden_channels=4, num_z=2, num_classes=3)
+    with torch.no_grad():
+        legacy.final_conv[0].weight.fill_(0.25)
+        legacy.predictor[0].weight.fill_(0.25)
+    normalized = FlashOCCHead2D(
+        in_channels=2, hidden_channels=4, num_z=2, num_classes=3, predictor_rms=16,
+    ).to(dtype=dtype)
+    normalized.load_state_dict(legacy.state_dict(), strict=True)
+
+    last_layer_inputs = []
+    normalized.predictor[-1].register_forward_pre_hook(lambda _, args: last_layer_inputs.append(args[0]))
+    bev = torch.full((1, 2, 3, 4), 512, dtype=dtype, requires_grad=True)
+    logits = normalized(bev)
+    assert logits.shape == (1, 3, 4, 2, 3)
+    rms = last_layer_inputs[0].float().square().mean(dim=-1).sqrt()
+    torch.testing.assert_close(rms, torch.full_like(rms, 16), atol=0.03, rtol=0)
+    logits.float().square().mean().backward()
+    assert torch.isfinite(logits).all() and torch.isfinite(bev.grad).all()
 
 
 def test_occ_source_boundary_uses_same_index_for_class_and_visibility(tmp_path):
@@ -116,6 +138,7 @@ def test_occupancy_uses_ego_pose_augmented_centres_height_and_valid_mask(tmp_pat
     "roi_xy, xs, ys, conv_yx",
     [
         ((-10, -10, 10, 30), slice(33, 67), slice(33, 100), (69, 36)),
+        ((-30, -10, 30, 30), slice(0, 100), slice(33, 100), (69, 100)),
         # Left/top canvas edges; exclude the x upper bound exactly on a centre.
         ((-29.7, 78.9, -28.5, 80.4), slice(0, 2), slice(181, 184), (4, 3)),
     ],
@@ -191,6 +214,125 @@ def test_fine_occ_samples_physical_centres_before_the_head():
     )
 
 
+@pytest.mark.parametrize("roi", [(2.5, 1.5, 6.25, 5.5), (0, 5.5, 2.75, 7), None])
+def test_coarse_convolution_and_roi_sampling_match_the_full_bev(roi):
+    settings = dict(in_channels=2, hidden_channels=4, num_z=2, num_classes=3)
+    old = FlashOCCHead2D(**settings)
+    head = FlashOCCHead2D(
+        **settings,
+        bev_grid_range=(0, 0, -1, 9, 7, 1),
+        bev_shape=(9, 7),
+        roi_xy=roi,
+        output_resolution=0.25,
+        conv_before_resize=True,
+    )
+    head.load_state_dict(old.state_dict(), strict=True)
+    bev = torch.randn(2, 2, 9, 7, requires_grad=True)
+    xs, ys = head.output_xy
+    full = torch.nn.functional.interpolate(
+        old.final_conv(bev.transpose(2, 3)), scale_factor=4, mode="bilinear", align_corners=False
+    )
+    expected = old.predictor(full.permute(0, 3, 2, 1)[:, xs, ys]).unflatten(-1, (2, 3))
+    actual = head(bev)
+    assert head.sampling_grid.shape == (ys.stop - ys.start, xs.stop - xs.start, 2)
+    assert head.resize is None and head.inner_xy is None
+    torch.testing.assert_close(actual, expected)
+    direction = torch.randn_like(actual)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual, bev, direction)[0],
+        torch.autograd.grad(expected, bev, direction)[0],
+    )
+
+
+@pytest.mark.parametrize(
+    "roi, coarse_xy",
+    [
+        ((1.2, 0.6, 4.2, 2.4), (slice(2, 7), slice(1, 4))),
+        ((0.0, 1.8, 3.6, 4.2), (slice(0, 6), slice(3, 7))),
+    ],
+)
+def test_aligned_occ_resizes_only_valid_coarse_features(roi, coarse_xy):
+    settings = dict(in_channels=2, hidden_channels=4, num_z=2, num_classes=3)
+    full = FlashOCCHead2D(**settings).double()
+    head = FlashOCCHead2D(
+        **settings,
+        bev_grid_range=(0, 0, -1, 5.4, 4.2, 1),
+        bev_shape=(9, 7),
+        roi_xy=roi,
+        output_resolution=0.2,
+        upsample_aligned_roi=True,
+    ).double()
+    head.load_state_dict(full.state_dict(), strict=True)
+    assert head.sampling_grid is None and head.resize == ((3, 3), None)
+    coarse = []
+    head.final_conv.register_forward_hook(lambda _, args, output: coarse.append(output))
+    bev = torch.randn(2, 2, 9, 7, dtype=torch.float64, requires_grad=True)
+    actual = head(bev)
+    xs, ys = coarse_xy
+    reference = full.final_conv(bev.transpose(2, 3))[:, :, ys, xs]
+    torch.testing.assert_close(coarse[0], reference)
+    fine = torch.nn.functional.interpolate(reference, scale_factor=3, mode="bilinear", align_corners=False)
+    expected = full.predictor(fine.permute(0, 3, 2, 1)).unflatten(-1, (2, 3))
+    torch.testing.assert_close(actual, expected)
+    direction = torch.randn_like(actual)
+    torch.testing.assert_close(
+        torch.autograd.grad(actual, bev, direction)[0],
+        torch.autograd.grad(expected, bev, direction)[0],
+    )
+
+
+def test_aligned_occ_rejects_a_partial_coarse_roi():
+    with pytest.raises(ValueError, match="ROI edges on shared BEV cell boundaries"):
+        FlashOCCHead2D(
+            bev_grid_range=(0, 0, -1, 5.4, 4.2, 1),
+            bev_shape=(9, 7),
+            roi_xy=(0.2, 0.6, 4.2, 2.4),
+            output_resolution=0.2,
+            upsample_aligned_roi=True,
+        )
+
+
+def test_coarse_geometry_uses_valid_voxel_fraction_and_only_runs_in_training():
+    head = FlashOCCHead2D(
+        in_channels=2, hidden_channels=4, num_z=2, num_classes=3, free_class=0,
+        bev_grid_range=(0, 0, -1, 1.2, 0.6, 1), bev_shape=(2, 1),
+        output_resolution=0.2, upsample_aligned_roi=True, coarse_geometry_weight=0.2,
+    )
+    with torch.no_grad():
+        head.final_conv[0].weight.fill_(0.1)
+        head.final_conv[0].bias.fill_(1.0)
+        head.coarse_geometry.weight.fill_(0.125)
+        head.coarse_geometry.bias.copy_(torch.tensor([-0.1, 0.2]))
+    encodings, geometry = [], []
+    head.final_conv.register_forward_hook(lambda _, args, output: encodings.append(output))
+    head.coarse_geometry.register_forward_hook(lambda _, args, output: geometry.append(output))
+    bev = torch.ones(1, 2, 2, 1, requires_grad=True)
+    labels = torch.full((6, 3, 2), 255, dtype=torch.uint8)
+    labels[0, :, 0] = torch.tensor([0, 1, 2])
+    labels[1, 1, 1] = 0
+    labels[3, :2, 1] = torch.tensor([1, 2])
+    sample = BaseDataElement(gt_occ_semantics=labels)
+
+    losses = head.loss(bev, [sample])
+    assert len(encodings) == len(geometry) == 1
+    coarse = geometry[0][0, :, 0]
+    logits = torch.stack((coarse[0, 0], coarse[1, 0], coarse[1, 1]))
+    expected = 0.2 * torch.nn.functional.binary_cross_entropy_with_logits(
+        logits, logits.new_tensor([2 / 3, 0, 1]),
+    )
+    loss = losses["occ.loss_coarse_geometry"]
+    torch.testing.assert_close(loss, expected)
+    assert torch.autograd.grad(loss, bev)[0].abs().sum() > 0
+
+    empty = BaseDataElement(gt_occ_semantics=torch.full_like(labels, 255))
+    ignored = head.loss(bev, [empty])["occ.loss_coarse_geometry"]
+    assert ignored.item() == 0 and ignored.requires_grad
+    geometry.clear()
+    assert head.eval().predict(bev).shape == (1, 6, 3, 2)
+    assert set(head.loss(bev, [sample])) == {"occ.loss_ce"}
+    assert geometry == []
+
+
 @pytest.mark.parametrize(
     "resolution, roi",
     [
@@ -227,7 +369,8 @@ def test_resized_crop_matches_full_grid_logits_and_gradients(resolution, roi):
     )
 
 
-def test_fine_labels_and_evaluator_use_augmented_source_voxels(tmp_path):
+@pytest.mark.parametrize("augmentation", ("none", "planar", "tilted"))
+def test_fine_labels_and_evaluator_use_source_voxels(tmp_path, augmentation):
     path = tmp_path / "labels.npz"
     labels = (np.arange(32).reshape(4, 4, 2) % 17).astype(np.uint8)
     mask = np.ones_like(labels, dtype=bool)
@@ -237,7 +380,7 @@ def test_fine_labels_and_evaluator_use_augmented_source_voxels(tmp_path):
         data_root=tmp_path,
         bev_grid_range=(-1.2, -1.2, -0.4, 1.2, 1.2, 0.4),
         bev_shape=(4, 4),
-        roi_xy=(-0.6, -0.8, 0.8, 0.6),
+        roi_xy=(-0.6, -0.9, 0.8, 0.6),
         output_resolution=0.1,
         point_cloud_range=(-1.2, -1.2, -0.4, 1.2, 1.2, 0.4),
         source_range=(-0.8, -0.8, -0.4, 0.8, 0.8, 0.4),
@@ -248,6 +391,11 @@ def test_fine_labels_and_evaluator_use_augmented_source_voxels(tmp_path):
         [[0, -1.2, 0, 0.13], [-1.2, 0, 0, 0.15], [0, 0, 1.2, 0.1], [0, 0, 0, 1]]
     )
     pose = np.array([[0, -1, 0, 0.41], [1, 0, 0, -0.08], [0, 0, 1, 0.05], [0, 0, 0, 1]])
+    if augmentation == "none":
+        pose = aug = np.eye(4)
+    elif augmentation == "tilted":
+        c, s = np.cos(0.2), np.sin(0.2)
+        pose[:3, :3] = np.array([[1, 0, 0], [0, c, -s], [0, s, c]]) @ pose[:3, :3]
     sample = dict(
         occ_path=path,
         lidar_aug_matrix=aug,
@@ -259,7 +407,7 @@ def test_fine_labels_and_evaluator_use_augmented_source_voxels(tmp_path):
     target = loader.annotations(sample)
     x, y, z = np.meshgrid(
         -0.55 + np.arange(14) * 0.1,
-        -0.75 + np.arange(14) * 0.1,
+        -0.85 + np.arange(15) * 0.1,
         [-0.2, 0.2],
         indexing="ij",
     )
@@ -270,7 +418,7 @@ def test_fine_labels_and_evaluator_use_augmented_source_voxels(tmp_path):
     expected = np.full(len(points), 255, dtype=np.uint8)
     select = tuple(indices[valid].T)
     expected[valid] = np.where(mask[select], labels[select], 255)
-    np.testing.assert_array_equal(target, expected.reshape(14, 14, 2))
+    np.testing.assert_array_equal(target, expected.reshape(14, 15, 2))
     # Several fine cells in a single shared 0.6 m cell read different source labels.
     assert torch.unique(target[:6, 2:8, 0]).numel() > 1
     assert (~valid).any() and (~mask[select]).any()
@@ -288,13 +436,16 @@ def test_fine_labels_and_evaluator_use_augmented_source_voxels(tmp_path):
     assert metric.evaluate(1)["occ/mIoU"] == 1
 
 
-def _check_distributed_occ_loss(rank, init_method):
+def _check_distributed_occ_loss(rank, init_method, class_weights, lovasz_weight):
     torch.distributed.init_process_group(
         "gloo", init_method=init_method, rank=rank, world_size=2
     )
     try:
         torch.manual_seed(42)
-        head = FlashOCCHead2D(in_channels=2, hidden_channels=4, num_z=1, num_classes=3)
+        head = FlashOCCHead2D(
+            in_channels=2, hidden_channels=4, num_z=1, num_classes=3,
+            class_weights=class_weights, lovasz_weight=lovasz_weight,
+        )
         bev = torch.randn(2, 2, 2, 2)
         for valid_counts in [(1, 4), (0, 1), (0, 0)]:
             gt = torch.full((2, 2, 2, 1), 255, dtype=torch.long)
@@ -310,10 +461,13 @@ def _check_distributed_occ_loss(rank, init_method):
             summed = torch.nn.functional.cross_entropy(
                 head(bev).reshape(-1, 3),
                 gt.flatten(),
+                weight=head.class_weights,
                 ignore_index=255,
                 reduction="sum",
             )
-            expected = torch.autograd.grad(summed / max(sum(valid_counts), 1), param)[0]
+            weights = class_weights if class_weights is not None else (1, 1, 1)
+            total_weight = sum(n * w for n, w in zip(valid_counts, weights))
+            expected = torch.autograd.grad(summed / (total_weight or 1), param)[0]
             torch.testing.assert_close(grad, expected)
     finally:
         torch.distributed.destroy_process_group()
@@ -322,15 +476,67 @@ def _check_distributed_occ_loss(rank, init_method):
 @pytest.mark.skipif(
     not torch.distributed.is_gloo_available(), reason="CPU Gloo unavailable"
 )
-def test_occ_loss_weights_valid_voxels_across_ranks(tmp_path):
+@pytest.mark.parametrize("class_weights", (None, (0.8, 2.0, 1.5)))
+@pytest.mark.parametrize("lovasz_weight", (0.0, 0.5))
+def test_occ_loss_weights_valid_voxels_across_ranks(tmp_path, class_weights, lovasz_weight):
     torch.multiprocessing.spawn(
-        _check_distributed_occ_loss, args=((tmp_path / "gloo").as_uri(),), nprocs=2
+        _check_distributed_occ_loss, args=((tmp_path / "gloo").as_uri(), class_weights, lovasz_weight), nprocs=2
     )
+
+
+@pytest.mark.parametrize("class_weights", (None, (0.8, 2.0, 1.5)))
+@pytest.mark.parametrize("lovasz_weight", (0.0, 0.5))
+def test_flashocc_voxel_ce_matches_pytorch_loss_and_gradient(class_weights, lovasz_weight, monkeypatch):
+    head = FlashOCCHead2D(
+        in_channels=2, hidden_channels=4, num_z=2, num_classes=3,
+        class_weights=class_weights, lovasz_weight=lovasz_weight,
+    )
+    generator = torch.Generator().manual_seed(31)
+    labels = torch.randint(3, (2, 23, 17, 2), generator=generator)
+    labels[:, ::3] = 255
+    logits = torch.randn(*labels.shape, 3, generator=generator, requires_grad=True)
+    monkeypatch.setattr(head, "forward", lambda _: logits)
+    samples = [BaseDataElement(gt_occ_semantics=target) for target in labels]
+
+    actual = head.loss(None, samples)["occ.loss_ce"]
+    expected = torch.nn.functional.cross_entropy(
+        logits.reshape(-1, 3), labels.flatten(), weight=head.class_weights, ignore_index=255
+    )
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(torch.autograd.grad(actual, logits)[0], torch.autograd.grad(expected, logits)[0])
+
+
+@pytest.mark.parametrize(
+    "target, expected", [([1, 0, 255], 0.225), ([0, 0, 255], 0.0), ([255, 255, 255], 0.0)]
+)
+def test_flashocc_lovasz_counts_free_negatives_and_ignores_unsupervised_voxels(
+    target, expected, monkeypatch
+):
+    head = FlashOCCHead2D(num_z=1, num_classes=3, free_class=0, lovasz_weight=0.5)
+    probabilities = torch.tensor([[0.1, 0.8, 0.1], [0.2, 0.7, 0.1], [0.01, 0.98, 0.01]])
+    logits = probabilities.log().reshape(1, 3, 1, 1, 3).requires_grad_()
+    monkeypatch.setattr(head, "forward", lambda _: logits)
+    sample = BaseDataElement(gt_occ_semantics=torch.tensor(target).reshape(3, 1, 1))
+
+    losses = head.loss(None, [sample])
+    lovasz = losses["occ.loss_lovasz"]
+    assert lovasz.item() == pytest.approx(expected)
+    grad = torch.autograd.grad(lovasz, logits)[0].reshape(3, 3)
+    assert torch.isfinite(grad).all()
+    if expected:
+        assert grad[0, 1] < 0 and grad[1, 1] > 0
+        assert grad[2].eq(0).all()
+    else:
+        assert grad.eq(0).all()
 
 
 def test_flashocc_axis_loss_mask_and_iou(tmp_path):
     head = FlashOCCHead2D(in_channels=2, hidden_channels=4, num_z=2, num_classes=3)
-    bev = torch.randn(1, 2, 3, 5, requires_grad=True)
+    # The only supervised voxel must have an active ReLU to test its gradient.
+    with torch.no_grad():
+        head.final_conv[0].weight.fill_(0.25)
+        head.final_conv[0].bias.zero_()
+    bev = torch.ones(1, 2, 3, 5, requires_grad=True)
     logits = head(bev)
     assert logits.shape == (1, 3, 5, 2, 3)
     gt = torch.full((3, 5, 2), 255, dtype=torch.uint8)
@@ -361,6 +567,22 @@ def test_flashocc_axis_loss_mask_and_iou(tmp_path):
     pred.flatten()[:4] = torch.tensor([0, 1, 1, 2])
     metric.process(None, [dict(gt_occ_semantics=y, pred_occ_semantics=pred)])
     assert metric.evaluate(1)["occ/mIoU"] == pytest.approx(0.5)
+
+
+@pytest.mark.parametrize("label, prediction", [(0, 3), (1, -1), (3, 0)])
+def test_occ_metric_rejects_out_of_range_supervised_classes(tmp_path, label, prediction):
+    bounds = [0, 0, 0, 1, 1, 1]
+    metric = Occ3DMetric(
+        target=dict(type=LoadOcc3D, data_root=tmp_path, bev_grid_range=bounds,
+                    bev_shape=[1, 1], point_cloud_range=bounds, num_z=1),
+        num_classes=3,
+    )
+    pred = torch.full((1, 1, 1), prediction)
+    with pytest.raises(ValueError, match="class indices"):
+        metric.process(None, [dict(gt_occ_semantics=torch.full_like(pred, label), pred_occ_semantics=pred)])
+    assert not metric.results
+    metric.process(None, [dict(gt_occ_semantics=torch.full_like(pred, 255), pred_occ_semantics=pred)])
+    assert metric.results[0].sum() == 0
 
 
 @pytest.mark.parametrize("resolution, scale", [(None, 1), (0.25, 4)])

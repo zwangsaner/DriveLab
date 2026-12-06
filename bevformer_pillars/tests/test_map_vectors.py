@@ -5,13 +5,13 @@ import numpy as np
 import pytest
 import torch
 
-from projects.bevformer_pillars.datasets.map_data import LoadNuScenesMapVectors
-from projects.bevformer_pillars.evaluation.map_metric import VectorMapMetric
-from projects.bevformer_pillars.models.heads.map_head import (
+from bevformer_pillars.datasets.map_data import LoadNuScenesMapVectors
+from bevformer_pillars.evaluation.map_metric import VectorMapMetric
+from bevformer_pillars.models.heads.map_head import (
     MapTRv2Head,
     _point_orders,
 )
-from projects.bevformer_pillars.tests.helpers import BEV_RANGE, ROI
+from bevformer_pillars.tests.helpers import BEV_RANGE, ROI
 
 
 @pytest.mark.parametrize("roll", [0, 0.15])
@@ -171,16 +171,26 @@ def test_decoupled_map_queries_and_point_permutations():
     )
     torch.testing.assert_close(primary["logits"], auxiliary["logits"][:, :, :3])
     torch.testing.assert_close(primary["points"], auxiliary["points"][:, :, :3])
+    hook = head.classifiers[0].register_forward_hook(lambda *_: pytest.fail("Inference ran an intermediate classifier"))
+    with torch.no_grad():
+        predictions = head.predict(bev)
+    hook.remove()
+    for logits, points, pred in zip(primary["logits"][-1], primary["points"][-1], predictions, strict=True):
+        scores, ids = logits.sigmoid().flatten().topk(len(pred))
+        torch.testing.assert_close(pred.scores, scores)
+        torch.testing.assert_close(pred.labels, ids % head.num_classes)
+        torch.testing.assert_close(pred.points, points[ids // head.num_classes] * head.span + head.origin)
 
     ring = torch.tensor([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]])
     line = torch.tensor([[0.0, 0.0], [1.0, 0.0], [2.0, 0.0], [3.0, 0.0], [4.0, 0.0]])
-    orders, valid = _point_orders(
+    orders, groups = _point_orders(
         torch.stack((ring, line)), torch.tensor([True, False])
     )
-    assert valid.sum(1).tolist() == [8, 2]
+    assert orders.shape == (10, 5, 2)
+    assert [(indices.tolist(), count) for indices, count, _ in groups] == [([1], 2), ([0], 8)]
     pred = torch.stack((ring[[2, 1, 0, 3, 2]], line.flip(0)))
     rows, labels, target = head._match(
-        torch.zeros(2, 3), pred, torch.tensor([1, 2]), orders, valid, 1
+        torch.zeros(2, 3), pred, torch.tensor([1, 2]), orders, groups, 1
     )
     assert labels.tolist() == [1, 2]
     torch.testing.assert_close(pred[rows], target)

@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from mmengine.config import read_base
-from projects.bevformer_pillars.models.heads.occ_head import FlashOCCHead2D
+
+from bevformer_pillars.models.heads.occ_head import FlashOCCHead2D
 
 with read_base():
     from ._base_.bevformer_pillars import model, pretrained, pretrained_checkpoints
@@ -54,6 +55,7 @@ flashocc_head = dict(
     bev_grid_range=bev_grid_range,
     bev_shape=bev_shape,
     output_resolution=0.1,  # metres per output cell along X and Y
+    conv_before_resize=True,
     # Key ego +x is forward and +y is left.
     roi_xy=(-10.0, -10.0, 30.0, 10.0),
 )
@@ -77,4 +79,4 @@ test_dataloader = val_dataloader
 val_evaluator = [occ_evaluator]
 test_evaluator = val_evaluator
 
-work_dir = "./work_dirs/bevformer_pillars_r50_nuscenes_occupancy"
+work_dir = "./work_dirs/bevformerv2_pillars_dla34_nuscenes_occupancy"

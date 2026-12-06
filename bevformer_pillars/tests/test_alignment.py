@@ -5,25 +5,24 @@ import numpy as np
 import pytest
 import torch
 from PIL import Image
-from projects.BEVFusion.bevfusion.transforms_3d import (
-    BEVFusionGlobalRotScaleTrans,
-    BEVFusionRandomFlip3D,
-)
 
 from mmdet3d.models import draw_heatmap_gaussian
-from mmdet3d.registry import MODELS, TASK_UTILS, TRANSFORMS
 from mmdet3d.structures import LiDARInstance3DBoxes, LiDARPoints
 from mmengine.dataset import Compose
+from mmengine.registry import MODELS, TASK_UTILS, TRANSFORMS
 from mmengine.structures import InstanceData
-from projects.bevformer_pillars.datasets.transforms import (
+from bevformer_pillars.datasets.transforms import (
+    BEVFusionGlobalRotScaleTrans,
     LoadFullFrameMultiViewImages,
     RandomLateralFlip,
     RandomPointThinning,
 )
-from projects.bevformer_pillars.models.encoders.view_transform import (
+from bevformer_pillars.models.encoders.view_transform import (
     project_reference_points,
 )
-from projects.bevformer_pillars.tests.helpers import (
+from bevformer_pillars.models.heads.detection_head import AlignedTransFusionBBoxCoder
+from bevformer_pillars.models.heads.transfusion_boxes import TransFusionBBoxCoder
+from bevformer_pillars.tests.helpers import (
     build_small_model,
     image_meta,
 )
@@ -152,6 +151,8 @@ def test_detection_heatmap_and_pillars_share_cell_edges(cfg, device):
         (0.33, 0.61, 0, 50, 51),
         (-1e-15, 15.33, 7, 49, 75),
         (0.33, below_15, 8, 50, 74),
+        (-29.9, -29.9, 2, 0, 0),
+        (79.9, 29.9, 2, 183, 99),
     ]
     xy = torch.tensor([row[:2] for row in cases], device=device)
     labels = torch.tensor([row[2] for row in cases], device=device)
@@ -179,7 +180,7 @@ def test_detection_heatmap_and_pillars_share_cell_edges(cfg, device):
 
 
 @pytest.mark.parametrize("flip", [False, True])
-def test_fixed_crop_pixels_and_camera_visibility(cfg, tmp_path, flip):
+def test_fixed_crop_pixels_and_camera_visibility(cfg, tmp_path, monkeypatch, flip):
     sizes = {"front": (1600, 900), "side": (960, 720)}
     images, expected_images = {}, []
     for name, (w, h) in sizes.items():
@@ -193,10 +194,19 @@ def test_fixed_crop_pixels_and_camera_visibility(cfg, tmp_path, flip):
         crop = resized[2:450, 16:784]
         expected_images.append(crop[:, ::-1] if flip else crop)
 
+    resize_calls = []
+    resize = Image.Image.resize
+
+    def record_resize(image, size, resample=None, box=None):
+        resize_calls.append((size, box))
+        return resize(image, size, resample, box)
+
+    monkeypatch.setattr(Image.Image, "resize", record_resize)
     loader = TRANSFORMS.build(
         dict(cfg.test_pipeline[0], cameras=tuple(sizes), flip_prob=float(flip))
     )
     data = loader(dict(images=images))
+    assert resize_calls == [((768, 448), (32, 4, 1568, 900)), ((800, 450), None)]
     assert data["img_shape"] == (448, 768)
     np.testing.assert_array_equal(data["view_shapes"], [(448, 768)] * 2)
     for actual, expected in zip(data["img"], expected_images):
@@ -243,7 +253,7 @@ def test_fixed_crop_rejects_implicit_pillow_padding(cfg):
 
 @pytest.mark.parametrize("image_flip", [False, True])
 @pytest.mark.parametrize("lidar_aug", [False, True])
-def test_projection_after_real_transforms(tmp_path, monkeypatch, image_flip, lidar_aug):
+def test_projection_after_real_transforms(tmp_path, image_flip, lidar_aug):
     # Views arrive out of order, with different sizes and intrinsics.
     infos = {}
     for i, (name, width, height) in enumerate([("right", 83, 51), ("left", 65, 45)]):
@@ -265,9 +275,7 @@ def test_projection_after_real_transforms(tmp_path, monkeypatch, image_flip, lid
             rot_range=[0.31, 0.31], scale_ratio_range=[1.09, 1.09], translation_std=0.2
         )
         data = global_aug(data)
-        choices = iter([1, 0])  # flip LiDAR y after rotate/translate/scale
-        monkeypatch.setattr(np.random, "choice", lambda _: next(choices))
-        data = BEVFusionRandomFlip3D()(data)
+        data = RandomLateralFlip(prob=1.0)(data)
 
     augmented = data["points"].tensor
     refs = torch.cat((augmented, torch.ones(3, 1)), -1)[:, None, :]
@@ -426,6 +434,41 @@ def test_asymmetric_grid_and_box_decoding(cfg):
         filter=True,
     )
     torch.testing.assert_close(boxes[0]["bboxes"][:, :2], xy[:2])
+
+
+@pytest.mark.parametrize("coder_type", [TransFusionBBoxCoder, AlignedTransFusionBBoxCoder])
+def test_box_decoder_applies_explicit_zero_threshold(coder_type):
+    coder = coder_type([0, 0], 1, [1, 1], post_center_range=[-1, -1, -1, 3, 3, 3], score_threshold=0.0)
+
+    def decode():
+        return coder.decode(
+            torch.tensor([[[0.0, 0.5]]]), torch.ones(1, 2, 2), torch.zeros(1, 3, 2),
+            torch.zeros(1, 2, 2), torch.zeros(1, 1, 2), None, filter=True,
+        )[0]["scores"]
+
+    torch.testing.assert_close(decode(), torch.tensor([0.5]))
+    coder.score_threshold = None
+    torch.testing.assert_close(decode(), torch.tensor([0.0, 0.5]))
+
+
+def test_box_decoder_can_reuse_head_outputs():
+    coder = TransFusionBBoxCoder([5, -2], 2, [0.5, 0.25])
+    center = torch.ones(1, 2, 2)
+    dim = torch.zeros(1, 3, 2)
+    args = torch.ones(1, 1, 2), torch.ones(1, 2, 2), dim, center, torch.zeros(1, 1, 2), None
+    first = coder.decode(*args)[0]["bboxes"]
+    torch.testing.assert_close(first, coder.decode(*args)[0]["bboxes"])
+    assert center.eq(1).all() and dim.eq(0).all()
+
+
+def test_transfusion_unit_nms_kernel_keeps_all_local_scores(cfg):
+    head = build_small_model(cfg, 12, 8).bbox_head.eval()
+    head.nms_kernel_size = 1
+    with torch.no_grad():
+        outputs = head(torch.rand(1, head.in_channels, 12, 8), [{}])[0][0]
+    expected = outputs["dense_heatmap"].sigmoid().flatten(1).topk(head.num_proposals).values
+    scores = outputs["query_heatmap_score"].gather(1, head.query_labels[:, None]).squeeze(1)
+    torch.testing.assert_close(scores, expected)
 
 
 @pytest.mark.parametrize("prob,sign", [(0.0, 1.0), (1.0, -1.0)])

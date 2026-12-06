@@ -2,13 +2,40 @@
 from itertools import product
 
 import pytest
+from mmcv.cnn.bricks.wrappers import ConvTranspose2d
+from mmcv.transforms import BaseTransform
+from mmdet.models import DetrTransformerDecoderLayer
+from mmdet.models.losses import FocalLoss, GaussianFocalLoss, L1Loss
+from mmdet.models.task_modules import PseudoSampler
+from mmdet.models.task_modules.assigners import FocalLossCost
 from mmengine.config import Config
-from projects.bevformer_pillars import PointToPillars, SingleFrameBEVFormer
-from projects.bevformer_pillars.datasets.occ_data import LoadOcc3D
-from projects.bevformer_pillars.engine.task_runner import configure_task_data
-from projects.bevformer_pillars.tests.helpers import BASE_CONFIG, SINGLE_SCALE_CONFIG
+from mmengine.model import BaseModule
+from mmengine.registry import DATASETS, METRICS, MODELS, TASK_UTILS, TRANSFORMS, DefaultScope
 
-from mmdet3d.registry import TRANSFORMS
+from mmdet3d import registry as mmdet3d_registry
+from mmdet3d.datasets import NuScenesDataset
+from mmdet3d.datasets.transforms import LoadPointsFromFile, Pack3DDetInputs
+
+from bevformer_pillars import PointToPillars, SingleFrameBEVFormer
+from bevformer_pillars.datasets.occ_data import LoadOcc3D
+from bevformer_pillars.datasets.transforms import BEVFusionGlobalRotScaleTrans
+from bevformer_pillars.engine.task_runner import configure_task_data
+from bevformer_pillars.evaluation.occ_metric import Occ3DMetric
+from bevformer_pillars.models.encoders.dla import DLA34
+from bevformer_pillars.models.encoders.image_fpn import GeneralizedLSSFPN
+from bevformer_pillars.models.fusion import ConvFuser
+from bevformer_pillars.models.heads.transfusion_boxes import HungarianAssigner3D
+from bevformer_pillars.tests.helpers import BASE_CONFIG, SINGLE_SCALE_CONFIG, build_small_model
+
+
+def test_project_components_are_registered_in_mmengine():
+    assert MODELS.get("mmengine.ConvFuser") is ConvFuser
+    assert TASK_UTILS.get("mmengine.HungarianAssigner3D") is HungarianAssigner3D
+    assert TRANSFORMS.get("mmengine.BEVFusionGlobalRotScaleTrans") is BEVFusionGlobalRotScaleTrans
+    for registry in (mmdet3d_registry.MODELS, mmdet3d_registry.TASK_UTILS, mmdet3d_registry.TRANSFORMS):
+        assert all(not component.__module__.startswith("bevformer_pillars.") for component in registry.module_dict.values())
+    assert {"SigmoidFocalLoss", "GaussianHeatmapLoss", "WeightedL1Loss"}.isdisjoint(MODELS.module_dict)
+    assert "SigmoidFocalCost" not in TASK_UTILS.module_dict
 
 
 def test_python_config_inheritance_and_dump(tmp_path, monkeypatch):
@@ -20,12 +47,19 @@ def test_python_config_inheritance_and_dump(tmp_path, monkeypatch):
     detectors = Config.fromfile(SINGLE_SCALE_CONFIG)
     assert base.model.view_transform.type is SingleFrameBEVFormer
     assert base.model.pillar_layer.type is PointToPillars
+    assert base.model.bbox_head.train_cfg.assigner.type is HungarianAssigner3D
+    assert base.model.bbox_head.train_cfg.assigner.cls_cost._scope_ == "mmdet"
+    assert base.model.bbox_head.loss_cls._scope_ == "mmdet"
+    augmentation = next(step for step in base.train_pipeline if step.type is BEVFusionGlobalRotScaleTrans)
+    assert augmentation._scope_ == "mmengine"
     assert detectors.model.data_preprocessor.voxel is False
     assert pretrained.model.view_transform.type is SingleFrameBEVFormer
     assert pretrained.val_dataloader.dataset.data_root == str(tmp_path)
     init_cfg = base.model.img_backbone.init_cfg
-    assert init_cfg.checkpoint == "torchvision://resnet50"
-    assert pretrained.model.img_backbone.init_cfg is None
+    assert init_cfg.checkpoint.endswith("/dla34-ba72cf86.pth")
+    assert base.model.img_backbone.type is DLA34
+    assert base.model.pts_neck.upsample_cfg.type is ConvTranspose2d
+    assert pretrained.model.img_backbone.init_cfg.checkpoint == init_cfg.checkpoint
     assert base.model.lidar_pretrained.checkpoint is None
     lidar_checkpoint = pretrained.model.lidar_pretrained.checkpoint
     assert lidar_checkpoint.endswith("191a3822.pth")
@@ -33,15 +67,21 @@ def test_python_config_inheritance_and_dump(tmp_path, monkeypatch):
     assert detectors.model.camera_pretrained.checkpoint.endswith(
         "bevformer_tiny_epoch_24.pth"
     )
-    assert pretrained.model.camera_pretrained.checkpoint == ("torchvision://resnet50")
+    assert detectors.model.img_backbone.init_cfg.checkpoint == init_cfg.checkpoint
+    assert pretrained.model.camera_pretrained.checkpoint == init_cfg.checkpoint
     pretrained.merge_from_dict({"model.camera_pretrained.checkpoint": None})
 
     saved = tmp_path / "saved.py"
     pretrained.dump(saved)
     restored = Config.fromfile(saved)
     for config in (base, pretrained, detectors, restored):
+        assert config.default_scope == "mmengine"
         assert config.bev_resolution == 0.6
+        assert config.model.img_backbone.type in (DLA34, f"{DLA34.__module__}.{DLA34.__name__}")
+        assert config.model.img_neck.in_channels == [128, 256, 512]
         assert config.model.img_neck.out_channels == 256
+        assert config.model.img_neck._scope_ == "mmengine"
+        assert config.model.fusion_layer._scope_ == "mmengine"
         assert config.model.view_transform.embed_dims == 256
         assert config.model.fusion_layer.in_channels == [256, 256]
         assert config.model.view_transform.bev_shape == [184, 100]
@@ -52,14 +92,55 @@ def test_python_config_inheritance_and_dump(tmp_path, monkeypatch):
             == config.model.view_transform.point_cloud_range
         )
         head = config.model.bbox_head
+        assert head.decoder_layer._scope_ == "mmengine"
         for stage in (head.train_cfg, head.test_cfg, head.bbox_coder):
             assert stage.voxel_size[:2] == [0.6, 0.6]
             assert stage.out_size_factor == 1
     assert restored.model.camera_pretrained.checkpoint is None
     assert configure_task_data(restored).model.camera_pretrained.checkpoint is None
     assigner = restored.model.bbox_head.train_cfg.assigner
-    assert assigner.type == "HungarianAssigner3D"
+    assert assigner.type == f"{HungarianAssigner3D.__module__}.HungarianAssigner3D"
+    assert assigner._scope_ == "mmengine"
     assert restored.optim_wrapper.type == "OptimWrapper"
+
+
+@pytest.mark.parametrize("config_kind", ["source", "snapshot"])
+def test_builds_components_with_their_configured_scopes(config_kind, tmp_path):
+    cfg = Config.fromfile(BASE_CONFIG)
+    augmentation_index = next(
+        i for i, step in enumerate(cfg.train_pipeline) if step.type is BEVFusionGlobalRotScaleTrans
+    )
+    if config_kind == "snapshot":
+        snapshot = tmp_path / "snapshot.py"
+        cfg.dump(snapshot)
+        cfg = Config.fromfile(snapshot)
+
+    with DefaultScope.overwrite_default_scope(cfg.default_scope):
+        model = build_small_model(cfg, 12, 8)
+        dataset = DATASETS.build(dict(cfg.val_dataloader.dataset, lazy_init=True))
+        metric = METRICS.build(dict(type=Occ3DMetric, target=cfg.occ_target))
+        augment = TRANSFORMS.build(cfg.train_pipeline[augmentation_index])
+
+    assert isinstance(model.pillar_layer, PointToPillars)
+    assert isinstance(model.img_backbone, DLA34)
+    assert isinstance(model.img_neck, GeneralizedLSSFPN)
+    assert isinstance(model.fusion_layer, ConvFuser)
+    assert isinstance(model.view_transform, BaseModule)
+    assert isinstance(model.perspective_head, BaseModule)
+    assert type(model.pts_voxel_encoder).__name__ == "PillarFeatureNet"
+    detection_head = model.bbox_head
+    assert type(detection_head.bbox_sampler) is PseudoSampler
+    assert type(detection_head.loss_cls) is FocalLoss
+    assert type(detection_head.loss_heatmap) is GaussianFocalLoss
+    assert type(detection_head.loss_bbox) is L1Loss
+    assert type(detection_head.bbox_assigner.cls_cost) is FocalLossCost
+    assert isinstance(detection_head.decoder[0], DetrTransformerDecoderLayer)
+    assert type(detection_head.bbox_assigner) is HungarianAssigner3D
+    assert type(dataset) is NuScenesDataset
+    assert any(type(transform) is LoadPointsFromFile for transform in dataset.pipeline.transforms)
+    assert isinstance(augment, BEVFusionGlobalRotScaleTrans)
+    assert isinstance(metric.loader, LoadOcc3D)
+    assert isinstance(metric.loader, BaseTransform)
 
 
 @pytest.mark.parametrize("boxes,vectors,occ", list(product((False, True), repeat=3)))
@@ -91,7 +172,25 @@ def test_config_selects_only_enabled_targets_and_metrics(boxes, vectors, occ, tm
     assert [m.type for m in active.test_evaluator] == [
         m.type for m in active.val_evaluator
     ]
-    assert all(t.type is not LoadOcc3D for t in active.test_dataloader.dataset.pipeline)
+    test_dataset = active.test_dataloader.dataset
+    assert test_dataset.type is NuScenesDataset
+    assert test_dataset.pipeline[-1].type is Pack3DDetInputs
+    assert all(t.type is not LoadOcc3D for t in test_dataset.pipeline)
+    assert test_dataset.load_eval_anns is False
+
+
+def test_evaluation_annotations_can_be_enabled():
+    cfg = Config.fromfile(BASE_CONFIG)
+    cfg.val_dataloader.dataset.pop("load_eval_anns", None)
+    cfg.test_dataloader.dataset.pop("load_eval_anns", None)
+    assert configure_task_data(cfg).val_dataloader.dataset.load_eval_anns is False
+
+    cfg.val_dataloader.dataset.load_eval_anns = True
+    assert configure_task_data(cfg).val_dataloader.dataset.load_eval_anns is True
+
+    cfg.test_dataloader.dataset.load_eval_anns = False
+    cfg.default_hooks.visualization = dict(draw=True, draw_gt=True)
+    assert configure_task_data(cfg).test_dataloader.dataset.load_eval_anns is True
 
 
 @pytest.mark.parametrize(
@@ -240,4 +339,5 @@ def test_no_heads_skip_training_before_dataset_access(tmp_path, occ_cfg):
     cfg.train_dataloader.dataset.dataset.ann_file = str(tmp_path / "absent.pkl")
     cfg.log_level = "WARNING"
     runner = RUNNERS.build(cfg)
+    assert runner.default_scope.scope_name == "mmengine"
     assert runner.train() is runner.model

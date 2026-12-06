@@ -2,8 +2,10 @@
 from os import getenv
 
 from mmengine.config import read_base
-from projects.bevformer_pillars.datasets.occ_data import LoadPanoBenchNuScenes
-from projects.bevformer_pillars.evaluation.occ_metric import Occ3DMetric
+
+from bevformer_pillars.datasets.occ_data import LoadPanoBenchNuScenes
+from bevformer_pillars.datasets.transforms import FilterLidarRange
+from bevformer_pillars.evaluation.occ_metric import Occ3DMetric
 
 with read_base():
     from ._base_.nuscenes_data import (
@@ -20,7 +22,6 @@ with read_base():
         bev_shape,
         default_hooks,
         default_scope,
-        enable_occ,
         env_cfg,
         flashocc_head,
         grid_size,
@@ -33,7 +34,6 @@ with read_base():
         pillar_grid_range,
         pillar_size,
         point_cloud_range,
-        pretrained,
         pretrained_checkpoints,
         resolved_bev_grid_inputs,
         resume,
@@ -51,26 +51,59 @@ with read_base():
 
 flashocc_head = dict(
     flashocc_head,
+    hidden_channels=64,
+    roi_xy=(-10.2, -10.2, 30.0, 10.2),  # whole 0.6 m BEV cells, in (xmin, ymin, xmax, ymax) order
     output_resolution=0.2,
+    upsample_aligned_roi=True,
     num_z=32,
     z_range=(-2.0, 4.4),
     num_classes=17,
+    free_class=0,
 )
-model = dict(model, occ_head=flashocc_head)
+
+# Cover both tasks' height ranges in the shared sensor grid. The box head
+# retains the nuScenes range inherited from the single-scale config.
+sensor_z_range = (
+    min(point_cloud_range[2], flashocc_head["z_range"][0]),
+    max(point_cloud_range[5], flashocc_head["z_range"][1]),
+)
+sensor_range = point_cloud_range.copy()
+sensor_grid_range = bev_grid_range.copy()
+sensor_range[2::3] = sensor_grid_range[2::3] = sensor_z_range
+flashocc_head = dict(flashocc_head, bev_grid_range=sensor_grid_range)
+model = dict(
+    model,
+    lidar_height_prior_weight=0.0,
+    lidar_height_max_offset=0.0,  # Maximum keyframe-guided reference displacement in metres.
+    sparse_depth_head=None,  # Optional supervision on the camera FPN during training.
+    view_transform=dict(model["view_transform"], point_cloud_range=sensor_grid_range),
+    pillar_layer=dict(model["pillar_layer"], point_cloud_range=sensor_grid_range, valid_range=sensor_range),
+    pts_voxel_encoder=dict(
+        model["pts_voxel_encoder"],
+        point_cloud_range=sensor_grid_range,
+        voxel_size=[*pillar_size, round(sensor_z_range[1] - sensor_z_range[0], 12)],
+    ),
+    occ_head=flashocc_head,
+)
 
 occ_target = dict(
     type=LoadPanoBenchNuScenes,
     occ_root=getenv("PANOBENCH_OCC_ROOT", "data/canonical_occ/panobench_nuscenes/vs_0.2"),
-    bev_grid_range=bev_grid_range,
+    bev_grid_range=sensor_grid_range,
     bev_shape=bev_shape,
-    point_cloud_range=point_cloud_range,
+    point_cloud_range=sensor_range,
     roi_xy=flashocc_head["roi_xy"],
     output_resolution=flashocc_head["output_resolution"],
     num_z=flashocc_head["num_z"],
     z_range=flashocc_head["z_range"],
 )
 occ_evaluator = dict(type=Occ3DMetric, target=occ_target, num_classes=flashocc_head["num_classes"], free_class=0)
-train_pipeline = [*detection_transforms, map_target, occ_target, pack_detection_inputs]
+train_pipeline = [
+    dict(step, point_cloud_range=sensor_range, box_point_cloud_range=point_cloud_range)
+    if str(step["type"]) == str(FilterLidarRange)
+    else step
+    for step in detection_transforms
+] + [map_target, occ_target, pack_detection_inputs]
 train_dataloader = dict(
     train_dataloader,
     batch_size=4,
@@ -79,9 +112,14 @@ train_dataloader = dict(
         dataset=dict(train_dataloader["dataset"]["dataset"], pipeline=train_pipeline),
     ),
 )
+test_pipeline = [
+    dict(step, point_cloud_range=sensor_range) if str(step["type"]) == str(FilterLidarRange) else step
+    for step in test_pipeline
+]
+val_dataloader = dict(val_dataloader, dataset=dict(val_dataloader["dataset"], pipeline=test_pipeline))
 test_dataloader = val_dataloader
 val_evaluator = [bbox_evaluator, map_evaluator, occ_evaluator]
 test_evaluator = val_evaluator
 
 optim_wrapper = dict(optim_wrapper, accumulative_counts=5)
-work_dir = "./work_dirs/bevformer_pillars_r50_panobench_nuscenes_02m"
+work_dir = "./work_dirs/bevformerv2_pillars_dla34_panobench_nuscenes_02m_shared_bev"

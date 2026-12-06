@@ -4,11 +4,11 @@ from copy import deepcopy
 import pytest
 import torch
 
-from projects.bevformer_pillars.tests.helpers import build_small_model
+from bevformer_pillars.tests.helpers import build_small_model
 
 
 def marked_weights(module, prefix, value):
-    # Expanded tensors keep the synthetic ResNet checkpoint small on disk.
+    # Expanded tensors keep the synthetic checkpoint small on disk.
     return {
         prefix + key: tensor.new_full((), value).expand_as(tensor)
         for key, tensor in module.state_dict().items()
@@ -37,14 +37,16 @@ def test_independent_pretrained_branches(cfg, tmp_path, camera, lidar):
     if camera:
         cam_state = {"module.fusion_layer.0.weight": torch.zeros_like(shared)}
         for name in cam_targets:
-            cam_state.update(marked_weights(getattr(model, name), f"module.{name}.", 7))
+            weights = marked_weights(getattr(model, name), f"module.{name}.", 7)
+            if name == "img_backbone":
+                weights = {key.replace(".norm", ".bn"): value for key, value in weights.items()}
+            cam_state.update(weights)
         torch.save(dict(state_dict=cam_state), cam_path)
+    stem = model.img_backbone.base_layer[0]
     if lidar:
         pts_state = marked_weights(model.pts_voxel_encoder, "voxel_encoder.", 9)
         pts_state.update(marked_weights(model.pillar_downsample, "downsample.", 9))
-        pts_state["img_backbone.conv1.weight"] = torch.zeros_like(
-            model.img_backbone.conv1.weight
-        )
+        pts_state["img_backbone.base_layer.0.weight"] = torch.zeros_like(stem.weight)
         torch.save(pts_state, lidar_path)
 
     model.init_weights()
@@ -58,9 +60,9 @@ def test_independent_pretrained_branches(cfg, tmp_path, camera, lidar):
     torch.testing.assert_close(model.fusion_layer[0].weight, shared)
     # Re-entering init_weights must preserve later fine-tuning or restoration.
     with torch.no_grad():
-        model.img_backbone.conv1.weight.fill_(0.25)
+        stem.weight.fill_(0.25)
     model.init_weights()
-    assert model.img_backbone.conv1.weight.eq(0.25).all()
+    assert stem.weight.eq(0.25).all()
 
 
 def test_invalid_branch_checkpoint_can_be_corrected(cfg, tmp_path):
@@ -103,20 +105,20 @@ def test_matching_bevformer_and_pointpillars(cfg, tmp_path, monkeypatch):
     cam_path, pts_path = tmp_path / "bevformer.pth", tmp_path / "pillar.pth"
     config.model.camera_pretrained.checkpoint = str(cam_path)
     config.model.lidar_pretrained = str(pts_path)
-    fallback = tmp_path / "resnet.pth"
+    fallback = tmp_path / "dla34.pth"
     model = build_small_model(
         config, 12, 8, dict(type="Pretrained", checkpoint=str(fallback))
     )
-    torch.save(marked_weights(model.img_backbone, "", 3), fallback)
+    imagenet = marked_weights(model.img_backbone, "", 3)
+    torch.save({key.replace(".norm", ".bn"): value for key, value in imagenet.items()}, fallback)
+    stem, stem_norm, _ = model.img_backbone.base_layer
     layer = model.view_transform.layers[0]
     pfn = model.pts_voxel_encoder.pfn_layers[0]
     pfn_linear = pfn.linear.weight.detach().clone()
     prefix = "module.pts_bbox_head.transformer.encoder.layers.0."
     spatial = "attentions.1.deformable_attention."
     cam = {
-        "module.img_backbone.conv1.weight": torch.full_like(
-            model.img_backbone.conv1.weight, 4
-        ),
+        "module.img_backbone.conv1.weight": torch.full_like(stem.weight, 4),
         prefix + spatial + "sampling_offsets.bias": torch.full_like(
             layer.cross_attn.offsets.bias, 5
         ),
@@ -152,18 +154,19 @@ def test_matching_bevformer_and_pointpillars(cfg, tmp_path, monkeypatch):
     torch.save(dict(state_dict=cam), cam_path)
     pts = marked_weights(model.pts_voxel_encoder, "voxel_encoder.", 11)
     pts["voxel_encoder.pfn_layers.0.linear.weight"] = torch.ones(64, 10)
-    pts["img_backbone.bn1.bias"] = torch.zeros_like(model.img_backbone.bn1.bias)
+    pts["img_backbone.base_layer.1.bias"] = torch.zeros_like(stem_norm.bias)
     torch.save(pts, pts_path)
     messages = []
     monkeypatch.setattr(
-        "projects.bevformer_pillars.models.pretrained.print_log",
+        "bevformer_pillars.models.pretrained.print_log",
         lambda msg, **kw: messages.append(msg),
     )
 
     model.init_weights()
     for tensor, value in [
-        (model.img_backbone.bn1.bias, 3),
-        (model.img_backbone.conv1.weight, 4),
+        (stem_norm.bias, 3),
+        (stem.weight, 3),
+        (model.img_backbone.level3.tree1.tree1.norm1.weight, 3),
         (layer.cross_attn.offsets.bias, 5),
         (layer.cross_attn.weights.weight, 6),
         (layer.cross_attn.value_proj.bias, 7),

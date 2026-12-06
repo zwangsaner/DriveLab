@@ -5,12 +5,13 @@ from pathlib import Path
 import numpy as np
 import torch
 from mmcv.transforms import BaseTransform
-
-from mmdet3d.registry import TRANSFORMS
+from mmengine.registry import TRANSFORMS
 
 from ..geometry.frames import keyframe_bev2ego
 from ..geometry.grid import cell_indices, metric_axis
 from ..geometry.occ_grid import OccupancyGrid
+
+_IDENTITY_POSE = np.eye(4)
 
 
 class _LoadOccupancy(BaseTransform):
@@ -47,7 +48,9 @@ class _LoadOccupancy(BaseTransform):
         inside_x, inside_y, inside_z = [
             (axis >= lo) & (axis < hi) for axis, lo, hi in zip(self.axes, valid[:3], valid[3:])
         ]
-        self.inside_roi = inside_x[:, None, None] & inside_y[None, :, None] & inside_z
+        self._inside_xy = inside_x[:, None] & inside_y[None, :]
+        self._inside_z = inside_z
+        self.inside_roi = self._inside_xy[..., None] & inside_z
         src = np.asarray(source_range, dtype=np.float64)
         step = np.broadcast_to(np.asarray(source_step, dtype=np.float64), (3,))
         if (
@@ -61,6 +64,17 @@ class _LoadOccupancy(BaseTransform):
             raise ValueError("Occupancy source bounds must cover whole voxels.")
         self.src_shape = tuple(np.rint(counts).astype(int))
         self.src_edges = [metric_axis(src[i], n, step=step[i]) for i, n in enumerate(self.src_shape)]
+        # Key-ego validation frames share the same axis-aligned voxel lookup.
+        source_indices, target_indices = [], []
+        for centres, edges, size, inside in zip(
+            self.axes, self.src_edges, self.src_shape, (inside_x, inside_y, inside_z)
+        ):
+            indices = np.searchsorted(edges, centres, side="right") - 1
+            valid = inside & (indices >= 0) & (indices < size)
+            source_indices.append(indices[valid])
+            target_indices.append(np.flatnonzero(valid))
+        self._aligned_source = np.ix_(*source_indices)
+        self._aligned_target = np.ix_(*target_indices)
 
     @property
     def centres(self):
@@ -77,18 +91,53 @@ class _LoadOccupancy(BaseTransform):
                 raise FileNotFoundError(f"No occupancy labels for sample {token} under {self.occ_root}")
         return scene
 
+    def _planar_indices(self, plane, rotation, offset):
+        """Index XY once for yaw, flips, scale and translation, then gather all Z bins."""
+        plane[..., 2] = self.axes[2][0]
+        source_xy = cell_indices((plane @ rotation + offset)[..., :2], self.src_edges[:2])
+        valid_xy = self._inside_xy & ((source_xy >= 0) & (source_xy < self.src_shape[:2])).all(-1)
+        target_x, target_y = np.nonzero(valid_xy)
+        source_x, source_y = source_xy[valid_xy].T
+        z = self.axes[2] * rotation[2, 2] + offset[2]
+        source_z = np.searchsorted(self.src_edges[2], z, side="right") - 1
+        valid_z = self._inside_z & (source_z >= 0) & (source_z < self.src_shape[2])
+        return (target_x[:, None], target_y[:, None], np.flatnonzero(valid_z)), (
+            source_x[:, None],
+            source_y[:, None],
+            source_z[valid_z],
+        )
+
     def annotations(self, sample):
         path = self._label_path(sample)
-        target_to_source = keyframe_bev2ego(sample) @ np.linalg.inv(sample.get("lidar_aug_matrix", np.eye(4)))
+        target_to_source = keyframe_bev2ego(sample)
+        if "lidar_aug_matrix" in sample:
+            target_to_source = target_to_source @ np.linalg.inv(sample["lidar_aug_matrix"])
         semantics, mask = self._read_labels(path)
-        # Bound coordinate and index storage to one XY plane per dataloader worker.
         target = np.full(self.shape, 255, dtype=np.uint8)
+        if np.array_equal(target_to_source, _IDENTITY_POSE):
+            values = semantics[self._aligned_source]
+            if mask is not None:
+                values = np.where(mask[self._aligned_source], values, 255)
+            target[self._aligned_target] = values
+            return torch.from_numpy(target)
+
         plane = np.empty((*self.shape[:2], 3), dtype=np.float64)
         plane[..., 0] = self.axes[0][:, None]
         plane[..., 1] = self.axes[1]
+        rotation = target_to_source[:3, :3].T
+        offset = target_to_source[:3, 3]
+        if not (rotation[:2, 2].any() or rotation[2, :2].any()):
+            output, source = self._planar_indices(plane, rotation, offset)
+            values = semantics[source]
+            if mask is not None:
+                values = np.where(mask[source], values, 255)
+            target[output] = values
+            return torch.from_numpy(target)
+
+        # Bound the lookup for pitched or rolled frames to one XY plane per worker.
         for k, z in enumerate(self.axes[2]):
             plane[..., 2] = z
-            ego = plane @ target_to_source[:3, :3].T + target_to_source[:3, 3]
+            ego = plane @ rotation + offset
             index = cell_indices(ego, self.src_edges)
             valid = self.inside_roi[..., k] & ((index >= 0) & (index < self.src_shape)).all(-1)
             selection = tuple(index[valid].T)
@@ -185,7 +234,30 @@ class LoadPanoBenchNuScenes(_LoadOccupancy):
         roi_xy=None,
         output_resolution=0.2,
         z_range=(-2.0, 4.4),
+        class_groups=None,
     ):
+        self.class_groups = None
+        self._class_lookup = None
+        if class_groups is not None:
+            groups = tuple((name, tuple(source_ids)) for name, source_ids in class_groups)
+            names = [name for name, _ in groups]
+            source_ids = [label for _, labels in groups for label in labels]
+            if (
+                not groups
+                or groups[0][1] != (0,)
+                or any(not isinstance(name, str) or not name or not labels for name, labels in groups)
+                or len(set(names)) != len(names)
+                or any(not isinstance(label, (int, np.integer)) for label in source_ids)
+                or sorted(source_ids) != list(range(self.NUM_CLASSES))
+            ):
+                raise ValueError(
+                    "PanoBench class groups must partition the source classes, "
+                    "with unique names and free space alone at index zero."
+                )
+            self.class_groups = groups
+            self._class_lookup = np.empty(self.NUM_CLASSES, dtype=np.uint8)
+            for label, (_, members) in enumerate(groups):
+                self._class_lookup[list(members)] = label
         super().__init__(
             bev_grid_range,
             bev_shape,
@@ -225,11 +297,12 @@ class LoadPanoBenchNuScenes(_LoadOccupancy):
             raise ValueError(f"{path}: occupancy must contain integer (x, y, z, panoptic_id) rows")
         coordinates = occupancy[:, :3]
         semantic_ids = occupancy[:, 3] // 1000
-        if (
-            np.any((coordinates < 0) | (coordinates >= self.src_shape))
-            or np.any((semantic_ids < 0) | (semantic_ids >= self.NUM_CLASSES))
+        if np.any((coordinates < 0) | (coordinates >= self.src_shape)) or np.any(
+            (semantic_ids < 0) | (semantic_ids >= self.NUM_CLASSES)
         ):
             raise ValueError(f"{path}: occupancy has out-of-range voxel indices or classes")
+        if self._class_lookup is not None:
+            semantic_ids = self._class_lookup[semantic_ids]
         semantics = np.zeros(self.src_shape, dtype=np.uint8)  # Unlisted voxels are free where valid.
         semantics[tuple(coordinates.T)] = semantic_ids
         return semantics, mask

@@ -1,15 +1,15 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import pytest
 from mmengine.config import Config
-from projects.bevformer_pillars.engine.task_runner import configure_task_data
-from projects.bevformer_pillars.tests.helpers import BASE_CONFIG
+from mmengine.registry import DefaultScope
+from bevformer_pillars.engine.task_runner import configure_task_data
+from bevformer_pillars.tests.helpers import BASE_CONFIG
 
-from mmdet3d.utils import register_all_modules
 
-
-@pytest.fixture(scope="session", autouse=True)
-def register_mmdet3d():
-    register_all_modules()
+@pytest.fixture(autouse=True)
+def mmengine_scope():
+    with DefaultScope.overwrite_default_scope("mmengine"):
+        yield
 
 
 @pytest.fixture(scope="module")

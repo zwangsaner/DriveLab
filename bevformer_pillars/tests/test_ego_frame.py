@@ -1,16 +1,19 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
 import torch
+from mmengine.dataset import Compose
 from pyquaternion import Quaternion
 from scipy.spatial.transform import Rotation
 
+from mmdet3d.evaluation.metrics import NuScenesMetric
 from mmdet3d.structures import LiDARInstance3DBoxes, LiDARPoints
-from projects.bevformer_pillars.datasets.transforms import RandomLateralFlip, ToKeyEgo
-from projects.bevformer_pillars.evaluation.detection_metric import EgoNuScenesMetric
-from projects.bevformer_pillars.models.encoders.view_transform import (
+from bevformer_pillars.datasets.transforms import RandomLateralFlip, ToKeyEgo
+from bevformer_pillars.evaluation.detection_metric import EgoNuScenesMetric
+from bevformer_pillars.models.encoders.view_transform import (
     project_reference_points,
 )
 
@@ -104,21 +107,25 @@ def test_key_ego_preserves_world_positions_and_each_camera_projection():
         )
 
 
-def test_lidar_points_use_vehicle_origin_without_camera_metadata():
+@pytest.mark.parametrize("with_images", [False, True])
+def test_stock_packer_uses_vehicle_origin_and_lidar_pose(cfg, with_images):
     lidar2ego = pose(-1.57, (0.9, 0.15, 1.85))
-    sample = ToKeyEgo()(
-        dict(
-            lidar_points=dict(lidar2ego=lidar2ego),
-            points=LiDARPoints([[0, 0, 0, 0.8]], points_dim=4),
-        )
+    sample = dict(
+        lidar_points=dict(lidar2ego=lidar2ego),
+        points=LiDARPoints([[0, 0, 0, 0.8]], points_dim=4),
     )
-    np.testing.assert_allclose(sample["points"].tensor[0], [0.9, 0.15, 1.85, 0.8])
-    np.testing.assert_array_equal(sample["bev2ego"], np.eye(4))
+    if with_images:
+        sample.update(images={"front": {}, "back": {}}, img=[np.zeros((2, 3, 3), dtype=np.uint8)] * 2)
+    packed = Compose([cfg.to_key_ego, cfg.test_pipeline[-1]])(sample)
+    np.testing.assert_allclose(packed["inputs"]["points"][0], [0.9, 0.15, 1.85, 0.8])
+    metadata = packed["data_samples"].metainfo
+    np.testing.assert_array_equal(metadata["lidar2ego"], lidar2ego)
+    np.testing.assert_array_equal(metadata["bev2ego"], np.eye(4))
 
 
 @pytest.mark.parametrize("augmented", [False, True])
 @pytest.mark.parametrize("offset_frame", [False, True])
-def test_detection_json_maps_key_ego_to_global_once(tmp_path, augmented, offset_frame):
+def test_detection_json_maps_key_ego_to_global_once(tmp_path, augmented, offset_frame, monkeypatch):
     sample_to_world = pose(0.2, (102, 201, 3), -0.12)
     key_to_world = (
         pose(0.17, (101.6, 200.9, 3.02), 0.16) if offset_frame else sample_to_world
@@ -174,6 +181,10 @@ def test_detection_json_maps_key_ego_to_global_once(tmp_path, augmented, offset_
         ],
     )
     files, _ = metric.format_results(metric.results, ["car"], str(tmp_path))
+    with monkeypatch.context() as patch:
+        patch.setattr(EgoNuScenesMetric, "_format_lidar_bbox", NuScenesMetric._format_lidar_bbox)
+        reference, _ = metric.format_results(metric.results, ["car"], str(tmp_path / "upstream"))
+    assert Path(files["pred_instances_3d"]).read_bytes() == Path(reference["pred_instances_3d"]).read_bytes()
     with open(files["pred_instances_3d"]) as handle:
         result, in_range = json.load(handle)["results"]["frame"]
     assert in_range["detection_score"] == pytest.approx(0.8)

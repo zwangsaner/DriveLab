@@ -52,4 +52,4 @@ with read_base():
 
 model = dict(model, bbox_head=transfusion_head, map_head=maptr_head, occ_head=None)
 enable_occ = None
-work_dir = "./work_dirs/bevformer_pillars_r50_nuscenes"
+work_dir = "./work_dirs/bevformerv2_pillars_dla34_nuscenes"

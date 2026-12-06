@@ -3,13 +3,15 @@ from os import getenv
 
 from mmengine.config import read_base
 from mmengine.dataset import DefaultSampler
-from projects.bevformer_pillars.datasets.map_data import (
+
+from bevformer_pillars.datasets.map_data import (
     LoadNuScenesMapVectors,
     PackMapDetInputs,
 )
-from projects.bevformer_pillars.datasets.nuscenes import NuScenesSensorDataset
-from projects.bevformer_pillars.datasets.occ_data import LoadOcc3D
-from projects.bevformer_pillars.datasets.transforms import (
+from bevformer_pillars.datasets.nuscenes import NuScenesSensorDataset
+from bevformer_pillars.datasets.occ_data import LoadOcc3D
+from bevformer_pillars.datasets.transforms import (
+    BEVFusionGlobalRotScaleTrans,
     FilterLidarRange,
     LoadAlignedLidarSweeps,
     LoadCroppedMultiViewImages,
@@ -17,16 +19,15 @@ from projects.bevformer_pillars.datasets.transforms import (
     RandomPointThinning,
     ToKeyEgo,
 )
-from projects.bevformer_pillars.evaluation.detection_metric import EgoNuScenesMetric
-from projects.bevformer_pillars.evaluation.map_metric import VectorMapMetric
-from projects.bevformer_pillars.evaluation.occ_metric import Occ3DMetric
-from projects.BEVFusion.bevfusion.transforms_3d import BEVFusionGlobalRotScaleTrans
-
+from bevformer_pillars.evaluation.detection_metric import EgoNuScenesMetric
+from bevformer_pillars.evaluation.map_metric import VectorMapMetric
+from bevformer_pillars.evaluation.occ_metric import Occ3DMetric
 from mmdet3d.datasets import CBGSDataset, NuScenesDataset
 from mmdet3d.datasets.transforms import (
     LoadAnnotations3D,
     LoadPointsFromFile,
     ObjectNameFilter,
+    Pack3DDetInputs,
     PointShuffle,
 )
 
@@ -89,7 +90,7 @@ load_images = dict(
     keep_bottom=True,
 )
 load_points = [
-    dict(type=LoadPointsFromFile, coord_type="LIDAR", load_dim=5, use_dim=5),
+    dict(_scope_="mmdet3d", type=LoadPointsFromFile, coord_type="LIDAR", load_dim=5, use_dim=5),
     dict(
         type=LoadAlignedLidarSweeps,
         sweeps_num=9,
@@ -101,10 +102,11 @@ load_points = [
 ]
 to_key_ego = dict(type=ToKeyEgo)
 load_train_images = dict(load_images, flip_prob=0.5, color_jitter=(0.15, 0.15, 0.10))
-load_boxes = dict(type=LoadAnnotations3D, with_bbox_3d=True, with_label_3d=True)
+load_boxes = dict(_scope_="mmdet3d", type=LoadAnnotations3D, with_bbox_3d=True, with_label_3d=True)
 bev_transforms = [
     to_key_ego,
     dict(
+        _scope_="mmengine",
         type=BEVFusionGlobalRotScaleTrans,
         rot_range=[-0.7854, 0.7854],
         scale_ratio_range=[0.9, 1.1],
@@ -115,7 +117,7 @@ bev_transforms = [
 ]
 point_transforms = [
     dict(type=RandomPointThinning, max_drop=0.10),
-    dict(type=PointShuffle),
+    dict(_scope_="mmdet3d", type=PointShuffle),
 ]
 map_target = dict(
     type=LoadNuScenesMapVectors,
@@ -134,7 +136,7 @@ detection_transforms = [
     *load_points,
     load_boxes,
     *bev_transforms,
-    dict(type=ObjectNameFilter, classes=class_names),
+    dict(_scope_="mmdet3d", type=ObjectNameFilter, classes=class_names),
     *point_transforms,
 ]
 train_pipeline = [*detection_transforms, map_target, pack_detection_inputs]
@@ -144,10 +146,11 @@ test_pipeline = [
     dict(load_points[1], test_mode=True),
     to_key_ego,
     dict(type=FilterLidarRange, point_cloud_range=point_cloud_range),
-    pack_sensor_inputs,
+    dict(pack_sensor_inputs, _scope_="mmdet3d", type=Pack3DDetInputs),
 ]
 
 dataset = dict(
+    _scope_="mmdet3d",
     type=NuScenesDataset,
     data_root=data_root,
     data_prefix=data_prefix,
@@ -161,6 +164,7 @@ train_dataloader = dict(
     persistent_workers=True,
     sampler=dict(type=DefaultSampler, shuffle=True),
     dataset=dict(
+        _scope_="mmdet3d",
         type=CBGSDataset,
         dataset=dict(
             **dataset,
@@ -181,11 +185,18 @@ val_dataloader = dict(
         **dataset,
         ann_file="nuscenes_infos_val.pkl",
         test_mode=True,
+        load_eval_anns=False,
         pipeline=test_pipeline,
     ),
 )
 test_dataloader = val_dataloader
-sensor_dataset = dict(dataset, type=NuScenesSensorDataset, filter_empty_gt=False, load_eval_anns=False)
+sensor_dataset = dict(
+    dataset,
+    _scope_="mmengine",
+    type=NuScenesSensorDataset,
+    filter_empty_gt=False,
+    load_eval_anns=False,
+)
 sensor_train_dataloader = dict(
     train_dataloader,
     dataset=dict(
@@ -194,7 +205,10 @@ sensor_train_dataloader = dict(
         pipeline=[*sensor_transforms, pack_sensor_inputs],
     ),
 )
-sensor_val_dataloader = dict(val_dataloader, dataset=dict(val_dataloader["dataset"], **sensor_dataset))
+sensor_val_dataloader = dict(
+    val_dataloader,
+    dataset=dict(val_dataloader["dataset"], filter_empty_gt=False, load_eval_anns=False),
+)
 bbox_evaluator = dict(
     type=EgoNuScenesMetric,
     data_root=data_root,

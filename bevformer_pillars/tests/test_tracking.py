@@ -1,7 +1,12 @@
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
+
 import numpy as np
-from projects.bevformer_pillars.tools.panobench_scene import voxel_faces
-from projects.bevformer_pillars.tools.render_panobench import top_occupancy
-from projects.bevformer_pillars.tools.track_training import select_metrics
+from bevformer_pillars.tools import track_training
+from bevformer_pillars.tools.panobench_scene import voxel_faces
+from bevformer_pillars.tools.render_panobench import top_occupancy
+from bevformer_pillars.tools.track_training import select_metrics
 
 
 def test_training_metrics_group_weighted_task_losses():
@@ -27,6 +32,27 @@ def test_validation_keeps_one_metric_per_task():
     assert select_metrics(row, batch_size=4) == ({
         "val/det_NDS": 0.4, "val/map_mAP": 0.2, "val/occ_mIoU": 0.1,
     }, True)
+
+
+def test_preview_starts_source_module_with_paths_from_callers_directory(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    config = Path("run/config.py")
+    config.parent.mkdir()
+    checkpoint = config.with_name("iter_5.pth")
+    checkpoint.touch()
+    launcher = Mock()
+    monkeypatch.setattr(track_training.subprocess, "run", launcher)
+    args = SimpleNamespace(
+        preview_config=config, preview_unit="iter", preview_index=2, model_python=Path(".venv/bin/python"),
+    )
+
+    output = track_training._preview(args, 5)
+
+    launcher.assert_called_once_with(
+        [tmp_path / args.model_python, "-m", "bevformer_pillars.tools.render_panobench",
+         tmp_path / config, tmp_path / checkpoint, tmp_path / output, "--object3d", "--index", "2"],
+        cwd=Path(track_training.__file__).resolve().parents[2], check=True,
+    )
 
 
 def test_occ_preview_respects_height_and_validity():

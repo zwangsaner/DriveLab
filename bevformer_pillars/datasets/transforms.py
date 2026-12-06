@@ -3,12 +3,13 @@ from io import BytesIO
 
 import numpy as np
 import torch
+from mmcv import impad
 from mmcv.transforms import BaseTransform
 from mmengine.fileio import get
+from mmengine.registry import TRANSFORMS
 from PIL import Image, ImageEnhance
 
-from mmdet3d.datasets.transforms import LoadPointsFromMultiSweeps
-from mmdet3d.registry import TRANSFORMS
+from mmdet3d.datasets.transforms import GlobalRotScaleTrans, LoadPointsFromMultiSweeps
 
 from ..geometry.frames import keyframe_lidar2ego
 
@@ -83,6 +84,10 @@ class ToKeyEgo(BaseTransform):
         return boxes.new_box(values)
 
     def transform(self, results):
+        # The stock multimodal packer only checks nested LiDAR metadata when
+        # camera metadata is absent.
+        if "lidar2ego" not in results:
+            results["lidar2ego"] = results["lidar_points"]["lidar2ego"]
         lidar2ego = keyframe_lidar2ego(results)
         results["bev_frame"] = "ego"
         results["bev_reference_sensor"] = "LIDAR_TOP"
@@ -113,8 +118,9 @@ def _select_points(results, keep):
 class FilterLidarRange(BaseTransform):
     """Keep points and optional box gravity centres in the half-open BEV range."""
 
-    def __init__(self, point_cloud_range):
+    def __init__(self, point_cloud_range, box_point_cloud_range=None):
         self.bounds = tuple(point_cloud_range)
+        self.box_bounds = self.bounds if box_point_cloud_range is None else tuple(box_point_cloud_range)
 
     def transform(self, results):
         points = results["points"]
@@ -126,13 +132,44 @@ class FilterLidarRange(BaseTransform):
         if "gt_bboxes_3d" in results:
             boxes = results["gt_bboxes_3d"]
             xyz = boxes.gravity_center
-            keep = ((xyz >= bounds[:3]) & (xyz < bounds[3:])).all(dim=1)
+            box_bounds = xyz.new_tensor(self.box_bounds, dtype=torch.float64)
+            keep = ((xyz >= box_bounds[:3]) & (xyz < box_bounds[3:])).all(dim=1)
             boxes = boxes[keep]
             boxes.limit_yaw(offset=0.5, period=2 * np.pi)
             results["gt_bboxes_3d"] = boxes
             if results.get("gt_labels_3d") is not None:
                 results["gt_labels_3d"] = results["gt_labels_3d"][keep.cpu().numpy()]
         return results
+
+
+# Adapted from the MMDetection3D v1.4.0 BEVFusion project. See bevformer_pillars/NOTICE.
+# modify from https://github.com/mit-han-lab/bevfusion
+@TRANSFORMS.register_module()
+class BEVFusionGlobalRotScaleTrans(GlobalRotScaleTrans):
+    """Rotate, translate and scale the points and boxes in that order."""
+
+    def transform(self, input_dict: dict) -> dict:
+        if "transformation_3d_flow" not in input_dict:
+            input_dict["transformation_3d_flow"] = []
+
+        self._rot_bbox_points(input_dict)
+
+        if "pcd_scale_factor" not in input_dict:
+            self._random_scale(input_dict)
+        self._trans_bbox_points(input_dict)
+        self._scale_bbox_points(input_dict)
+
+        input_dict["transformation_3d_flow"].extend(["R", "T", "S"])
+
+        lidar_augs = np.eye(4)
+        lidar_augs[:3, :3] = input_dict["pcd_rotation"].T * input_dict["pcd_scale_factor"]
+        lidar_augs[:3, 3] = input_dict["pcd_trans"] * input_dict["pcd_scale_factor"]
+
+        if "lidar_aug_matrix" not in input_dict:
+            input_dict["lidar_aug_matrix"] = np.eye(4)
+        input_dict["lidar_aug_matrix"] = lidar_augs @ input_dict["lidar_aug_matrix"]
+
+        return input_dict
 
 
 @TRANSFORMS.register_module()
@@ -202,6 +239,24 @@ class LoadFullFrameMultiViewImages(BaseTransform):
     def _view_geometry(self, source_size, scale):
         return tuple(max(1, round(length * scale)) for length in source_size), None
 
+    @staticmethod
+    def _resize_view(image, resize_size, crop_box):
+        resample = Image.Resampling.BILINEAR
+        if crop_box is None:
+            return image.resize(resize_size, resample)
+        step_x, remainder_x = divmod(image.width, resize_size[0])
+        step_y, remainder_y = divmod(image.height, resize_size[1])
+        if remainder_x or remainder_y:
+            return image.resize(resize_size, resample).crop(crop_box)
+
+        # An integer reduction keeps the same pixel centres and filter support.
+        left, top, right, bottom = crop_box
+        return image.resize(
+            (right - left, bottom - top),
+            resample,
+            box=(left * step_x, top * step_y, right * step_x, bottom * step_y),
+        )
+
     def transform(self, results):
         images, paths, projections, affines, view_shapes = [], [], [], [], []
         scale = self.scale if self.scale_range is None else np.random.uniform(*self.scale_range)
@@ -214,14 +269,13 @@ class LoadFullFrameMultiViewImages(BaseTransform):
             with Image.open(BytesIO(get(path, backend_args=self.backend_args))) as src:
                 width, height = src.size
                 resize_size, crop_box = self._view_geometry(src.size, scale)
-                img = src.convert("RGB").resize(resize_size, Image.Resampling.BILINEAR)
+                img = self._resize_view(src.convert("RGB"), resize_size, crop_box)
             # PIL resamples pixel centres: u' = sx * (u + 0.5) - 0.5.
             sx, sy = resize_size[0] / width, resize_size[1] / height
             affine = np.eye(4, dtype=np.float32)
             affine[0, 0], affine[1, 1] = sx, sy
             affine[0, 3], affine[1, 3] = (sx - 1) / 2, (sy - 1) / 2
             if crop_box is not None:
-                img = img.crop(crop_box)
                 affine[:2, 3] -= crop_box[:2]
             w, h = img.size
             for enhance, factor in zip(
@@ -246,7 +300,7 @@ class LoadFullFrameMultiViewImages(BaseTransform):
         # Only variable-sized full-frame views need padding before stacking.
         max_h, max_w = np.max(view_shapes, axis=0)
         results["img"] = [
-            img if (h, w) == (max_h, max_w) else np.pad(img, ((0, max_h - h), (0, max_w - w), (0, 0)))
+            img if (h, w) == (max_h, max_w) else impad(img, shape=(max_h, max_w))
             for img, (h, w) in zip(images, view_shapes)
         ]
         results.update(
@@ -263,7 +317,7 @@ class LoadFullFrameMultiViewImages(BaseTransform):
 
 @TRANSFORMS.register_module()
 class LoadCroppedMultiViewImages(LoadFullFrameMultiViewImages):
-    """Resize each view, then crop horizontally about the centre.
+    """Load a fixed crop defined in resized full-frame coordinates.
 
     Sizes are (width, height). The vertical crop is centred by default.
     With keep_bottom=True the entire excess height is removed from the top.

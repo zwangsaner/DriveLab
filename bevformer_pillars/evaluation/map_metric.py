@@ -1,9 +1,8 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 import numpy as np
-from scipy.spatial.distance import cdist
-
-from mmdet3d.registry import METRICS
 from mmengine.evaluator import BaseMetric
+from mmengine.registry import METRICS
+from scipy.spatial.distance import cdist
 
 from ..datasets.map_data import MAP_CLASSES, LoadNuScenesMapVectors, resample_line
 

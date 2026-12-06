@@ -3,8 +3,8 @@ from copy import deepcopy
 from pathlib import Path
 
 import numpy as np
+from mmengine.registry import MODELS
 
-from mmdet3d.registry import MODELS
 from mmdet3d.structures import LiDARInstance3DBoxes
 
 CONFIG_DIR = Path(__file__).resolve().parents[1] / "configs"

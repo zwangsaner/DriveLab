@@ -1,0 +1,16 @@
+The components listed below are adapted from the BEVFusion project in
+MMDetection3D v1.4.0 at commit fe25f7a51d36e3702f961e198894580d83c4387b.
+https://github.com/open-mmlab/mmdetection3d/tree/fe25f7a51d36e3702f961e198894580d83c4387b/projects/BEVFusion
+
+- datasets/transforms.py (BEVFusionGlobalRotScaleTrans)
+- models/encoders/image_fpn.py
+- models/fusion.py
+- models/heads/transfusion_boxes.py
+- models/heads/transfusion_decoder.py
+- models/heads/transfusion_head.py
+
+Copyright 2018-2019 Open-MMLab. All rights reserved.
+Licensed under the Apache License, Version 2.0. See LICENSE-BEVFusion in this directory.
+
+The adaptation retains the selected model, detection and transform classes
+and their parameter layouts. The components are registered in MMEngine.

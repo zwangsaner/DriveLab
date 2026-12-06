@@ -2,17 +2,14 @@
 from mmdet.models.losses import FocalLoss, GaussianFocalLoss, L1Loss
 from mmdet.models.task_modules.assigners import FocalLossCost
 from mmengine.config import read_base
-from projects.bevformer_pillars.models.heads.detection_head import (
+from torch.nn import LayerNorm, ReLU
+
+from bevformer_pillars.models.heads.detection_head import (
     AlignedTransFusionBBoxCoder,
     AlignedTransFusionHead,
 )
-from projects.BEVFusion.bevfusion.transformer import TransformerDecoderLayer
-from projects.BEVFusion.bevfusion.utils import (
-    BBoxBEVL1Cost,
-    IoU3DCost,
-)
-from torch.nn import LayerNorm, ReLU
-
+from bevformer_pillars.models.heads.transfusion_boxes import BBoxBEVL1Cost, HungarianAssigner3D, IoU3DCost
+from bevformer_pillars.models.heads.transfusion_decoder import TransformerDecoderLayer
 from mmdet3d.structures.ops import BboxOverlaps3D
 
 with read_base():
@@ -68,6 +65,7 @@ transfusion_head = dict(
     nms_kernel_size=3,
     num_decoder_layers=1,
     decoder_layer=dict(
+        _scope_="mmengine",
         type=TransformerDecoderLayer,
         self_attn_cfg=dict(embed_dims=128, num_heads=8, dropout=0.1),
         cross_attn_cfg=dict(embed_dims=128, num_heads=8, dropout=0.1),
@@ -95,10 +93,10 @@ transfusion_head = dict(
         pos_weight=-1,
         code_weights=[1.0] * 8 + [0.2, 0.2],
         assigner=dict(
-            # TransFusionHead selects its loss path by the class name.
-            type="HungarianAssigner3D",
-            iou_calculator=dict(type=BboxOverlaps3D, coordinate="lidar"),
-            cls_cost=dict(type=FocalLossCost, gamma=2.0, alpha=0.25, weight=0.15),
+            _scope_="mmengine",
+            type=HungarianAssigner3D,
+            iou_calculator=dict(_scope_="mmdet3d", type=BboxOverlaps3D, coordinate="lidar"),
+            cls_cost=dict(_scope_="mmdet", type=FocalLossCost, gamma=2.0, alpha=0.25, weight=0.15),
             reg_cost=dict(type=BBoxBEVL1Cost, weight=0.25),
             iou_cost=dict(type=IoU3DCost, weight=0.25),
         ),
@@ -121,6 +119,7 @@ transfusion_head = dict(
         code_size=10,
     ),
     loss_cls=dict(
+        _scope_="mmdet",
         type=FocalLoss,
         use_sigmoid=True,
         gamma=2.0,
@@ -128,8 +127,8 @@ transfusion_head = dict(
         reduction="mean",
         loss_weight=1.0,
     ),
-    loss_heatmap=dict(type=GaussianFocalLoss, reduction="mean", loss_weight=1.0),
-    loss_bbox=dict(type=L1Loss, reduction="mean", loss_weight=0.25),
+    loss_heatmap=dict(_scope_="mmdet", type=GaussianFocalLoss, reduction="mean", loss_weight=1.0),
+    loss_bbox=dict(_scope_="mmdet", type=L1Loss, reduction="mean", loss_weight=0.25),
 )
 
 model = dict(model, bbox_head=transfusion_head, map_head=None, occ_head=None)
@@ -144,4 +143,4 @@ train_dataloader = dict(
 val_evaluator = [bbox_evaluator]
 test_evaluator = val_evaluator
 
-work_dir = "./work_dirs/bevformer_pillars_r50_nuscenes_detection"
+work_dir = "./work_dirs/bevformerv2_pillars_dla34_nuscenes_detection"

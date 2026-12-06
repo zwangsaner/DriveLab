@@ -3,14 +3,14 @@ import math
 
 import torch
 from mmcv.ops import MultiScaleDeformableAttention
+from mmdet.models.losses import FocalLoss
 from mmdet.utils import reduce_mean
+from mmengine.model import BaseModule
+from mmengine.registry import MODELS
+from mmengine.structures import InstanceData
 from scipy.optimize import linear_sum_assignment
 from torch import nn
 from torch.nn import functional as F
-
-from mmdet3d.registry import MODELS
-from mmengine.model import BaseModule
-from mmengine.structures import InstanceData
 
 
 class _MapDecoderLayer(nn.Module):
@@ -66,20 +66,33 @@ class _MapDecoderLayer(nn.Module):
 
 
 def _point_orders(points, closed):
-    """Equivalent traversals of open lines and closed, unoriented contours."""
-    if not closed.any():
-        orders = torch.stack((points, points.flip(1)), dim=1)
-        return orders, closed.new_ones(orders.shape[:2])
-    p = points.size(1) - 1
-    offsets = torch.arange(p, device=points.device)
-    cycles = points[:, (offsets[:, None] + offsets) % p]
-    cycles = torch.cat((cycles, cycles[:, :, :1]), dim=2)
-    orders = torch.cat((cycles, cycles.flip(2)), dim=1)
-    orders[~closed, 0] = points[~closed]
-    orders[~closed, 1] = points[~closed].flip(1)
-    valid = closed[:, None].expand(-1, 2 * p).clone()
-    valid[:, :2] = True
-    return orders, valid
+    """Pack valid traversals and retain the original target indices for matching."""
+    n_open = len(points) - int(closed.sum())
+    indices = torch.arange(len(points), device=points.device)
+    if 0 < n_open < len(points):
+        indices = closed.long().argsort(stable=True)
+    blocks, groups = [], []
+    start = 0
+    for is_closed, group in ((False, indices[:n_open]), (True, indices[n_open:])):
+        if not len(group):
+            continue
+        lines = points if len(group) == len(points) else points[group]
+        if is_closed:
+            p = lines.size(1) - 1
+            offsets = torch.arange(p, device=points.device)
+            cycles = lines[:, (offsets[:, None] + offsets) % p]
+            cycles = torch.cat((cycles, cycles[:, :, :1]), dim=2)
+            orders = torch.cat((cycles, cycles.flip(2)), dim=1)
+        else:
+            orders = torch.stack((lines, lines.flip(1)), dim=1)
+        count = orders.size(1)
+        first = start + torch.arange(len(group), device=points.device) * count
+        groups.append((group, count, first))
+        blocks.append(orders.flatten(0, 1))
+        start += len(group) * count
+    if not blocks:
+        return points, groups
+    return (torch.cat(blocks) if len(blocks) > 1 else blocks[0]), groups
 
 
 @MODELS.register_module()
@@ -122,6 +135,7 @@ class MapTRv2Head(BaseModule):
         self.num_classes, self.max_per_img = num_classes, max_per_img
         self.cls_weight, self.pts_weight = cls_weight, pts_weight
         self.dir_weight, self.bev_seg_weight = dir_weight, bev_seg_weight
+        self.loss_cls = FocalLoss(use_sigmoid=True, gamma=2.0, alpha=0.25, reduction="sum")
         roi = torch.tensor(point_cloud_range, dtype=torch.float32)
         grid = torch.tensor(bev_grid_range, dtype=torch.float32)
         self.register_buffer("origin", roi[:2], persistent=False)
@@ -148,7 +162,7 @@ class MapTRv2Head(BaseModule):
         if bev_seg_weight:
             self.seg = nn.Conv2d(embed_dims, 1, 1)
 
-    def forward(self, bev, with_aux=None):
+    def forward(self, bev, with_aux=None, *, last_only=False):
         with_aux = self.training if with_aux is None else with_aux
         n = self.num_one2one + (self.num_one2many if with_aux else 0)
         # The shared detector BEV is [B,C,X,Y]. Deformable attention indexes
@@ -164,32 +178,44 @@ class MapTRv2Head(BaseModule):
         group = torch.arange(n, device=bev.device) >= self.num_one2one
         mask = (group[:, None] != group) if n > self.num_one2one else None
         logits, points = [], []
-        for layer, classifier in zip(self.layers, self.classifiers):
+        for i, (layer, classifier) in enumerate(zip(self.layers, self.classifiers)):
             grid_refs = (
                 refs * self.span + self.origin - self.grid_origin
             ) / self.grid_span
             q = layer(q, pos, memory, grid_refs, shapes, mask)
             refined = (torch.logit(refs.float(), eps=1e-5) + layer.reg(q)).sigmoid()
-            logits.append(classifier(q.mean(dim=2)))
-            points.append(refined)
+            if not last_only or i == len(self.layers) - 1:
+                logits.append(classifier(q.mean(dim=2)))
+                points.append(refined)
             refs = refined.detach()
         return dict(logits=torch.stack(logits), points=torch.stack(points), bev_seg=seg)
 
     @torch.no_grad()
-    def _match(self, logits, pred, labels, orders, valid, repeats):
+    def _match(self, logits, pred, labels, orders, groups, repeats):
         prob = logits.float().sigmoid()
         neg = -0.75 * prob.square() * (1 - prob).clamp_min(1e-8).log()
         pos = -0.25 * (1 - prob).square() * prob.clamp_min(1e-8).log()
-        dist = torch.cdist(
-            pred.float().flatten(1), orders.flatten(2).flatten(0, 1), p=1
-        ).reshape(len(pred), *valid.shape)
-        dist, order = dist.masked_fill(~valid, float("inf")).min(dim=-1)
+        distances = torch.cdist(pred.float().flatten(1), orders.flatten(1), p=1)
+        if len(groups) == 1:
+            _, count, first = groups[0]
+            dist, offset = distances.reshape(len(pred), len(labels), count).min(dim=-1)
+            order = first + offset
+        else:
+            dist = distances.new_empty((len(pred), len(labels)))
+            order = labels.new_empty((len(pred), len(labels)))
+            start = 0
+            for indices, count, first in groups:
+                end = start + len(indices) * count
+                best, offset = distances[:, start:end].reshape(len(pred), len(indices), count).min(dim=-1)
+                dist[:, indices] = best
+                order[:, indices] = first + offset
+                start = end
         classification_cost = (pos - neg)[:, labels]
         cost = self.cls_weight * classification_cost + self.pts_weight * dist
         rows, cols = linear_sum_assignment(cost.repeat(1, repeats).cpu().numpy())
         rows = torch.as_tensor(rows, device=pred.device)
         cols = torch.as_tensor(cols, device=pred.device) % len(labels)
-        return rows, labels[cols], orders[cols, order[rows, cols]]
+        return rows, labels[cols], orders[order[rows, cols]]
 
     def _group_loss(self, logits, points, targets, repeats):
         logits, points = logits.float(), points.float()
@@ -197,11 +223,11 @@ class MapTRv2Head(BaseModule):
         pts_loss = points.sum() * 0.0
         dir_loss = points.sum() * 0.0
         count = 0
-        for b, (labels, orders, valid) in enumerate(targets):
+        for b, (labels, orders, groups) in enumerate(targets):
             if not len(labels):
                 continue
             rows, matched_labels, dest = self._match(
-                logits[b], points[b], labels, orders, valid, repeats
+                logits[b], points[b], labels, orders, groups, repeats
             )
             classes[b, rows, matched_labels] = 1
             src = points[b, rows]
@@ -212,11 +238,8 @@ class MapTRv2Head(BaseModule):
             dir_loss = dir_loss + ((1 - cosine) * (dst_dir.norm(dim=-1) > 1e-6)).sum()
             count += len(rows)
         denom = reduce_mean(points.new_tensor(float(count))).clamp_min(1.0)
-        p = logits.sigmoid()
-        focal = torch.where(classes.bool(), 0.25 * (1 - p).square(), 0.75 * p.square())
-        cls_loss = F.binary_cross_entropy_with_logits(logits, classes, reduction="none")
         return dict(
-            loss_cls=self.cls_weight * (focal * cls_loss).sum() / denom,
+            loss_cls=self.cls_weight * self.loss_cls(logits, classes) / denom,
             loss_pts=self.pts_weight * pts_loss / denom,
             loss_dir=self.dir_weight * dir_loss / denom,
         )
@@ -226,10 +249,10 @@ class MapTRv2Head(BaseModule):
         targets = []
         for sample in samples:
             gt = sample.gt_map_vectors
-            orders, valid = _point_orders(
+            orders, groups = _point_orders(
                 (gt.points - self.origin) / self.span, gt.closed
             )
-            targets.append((gt.labels, orders, valid))
+            targets.append((gt.labels, orders, groups))
         losses = {}
         groups = [("", slice(0, self.num_one2one), 1)]
         if self.num_one2many:
@@ -253,7 +276,7 @@ class MapTRv2Head(BaseModule):
         return losses
 
     def predict(self, bev):
-        out = self(bev, with_aux=False)
+        out = self(bev, with_aux=False, last_only=True)
         results = []
         for logits, points in zip(out["logits"][-1], out["points"][-1]):
             prob = logits.sigmoid().flatten()
