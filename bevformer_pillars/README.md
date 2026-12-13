@@ -312,6 +312,22 @@ cfg.dump('bevformer_pillars_local_weights.py')
 
 训练、验证和推理共用同一个裁剪窗口。在缩放后的图像上保留 `x ∈ [16, 784)`、`y ∈ [2, 450)` 的像素，直接得到输入张量 `[B, 6, 3, 448, 768]`，无需补边。对 nuScenes 的 `1600 × 900` 原图，未翻转时的像素中心投影为 `u′ = 0.5(u + 0.5) − 0.5 − 16`、`v′ = 0.5(v + 0.5) − 0.5 − 2`。训练时的水平翻转在裁剪后执行，令 `u′ ← 767 − u′`。[数据配置](configs/_base_/nuscenes_data.py) · [图像变换](datasets/transforms.py)
 
+在 `image_transforms` 中可单独移除、替换或调整缩放和裁剪的顺序。裁剪窗口按这一步收到的图像尺寸计算。`train_image_transforms` 为当前帧和历史帧添加颜色扰动和独立翻转，删除 `RandomImageFlip` 即可只关闭图像翻转。
+
+自定义图像变换放在 `LoadMultiViewImages` 和 `FormatMultiViewImages` 之间。此时 `results["img"]` 是未补边的 RGB Pillow 图像列表。几何变换把自己的像素中心变换矩阵左乘到每路 `img_aug_matrix`，保留原始标定。最后一步统一转成 NumPy 数组，记录各路有效尺寸 `view_shapes`，按需补到共同的 `img_shape`。
+
+固定窗口可以用下面这一步替换 `ResizeMultiViewImages` 和 `CropMultiViewImages`，在同一视野内一次重采样到较小尺寸。省略 `output_size` 时输出裁剪尺寸。旧实验快照中的 `LoadCroppedMultiViewImages` 和 `LoadFullFrameMultiViewImages` 仍可直接加载。
+
+```python
+dict(
+    type="ResizeCropMultiViewImages",
+    resize_size=(800, 450),
+    crop_size=(768, 448),
+    keep_bottom=True,
+    output_size=(576, 336),
+)
+```
+
 设 `T = lidar2ego` 为关键帧雷达的安装外参。关键帧和已合并的历史点先经 `T` 进入车体系，再经 `A = lidar_aug_matrix` 增强并分柱。检测框重心也经同一个 `T` 变换，再换回 MMDetection3D 的底部中心表示。对相机 `i`，`ego2img[i] = lidar2img[i] @ inverse(T)`。nuScenes v2 的每路 `lidar2img[i]` 已包含从该关键帧到该相机曝光时刻的自车运动。每个 BEV 参考点先撤销 `A`，经 `ego2img` 投影和透视除法，再施加本相机的 `img_aug_matrix`，采样结果写回原查询格。[坐标变换](datasets/transforms.py) · [图像投影](models/encoders/view_transform.py)
 
 未增强的共享 BEV 和 Occ3D 源标签使用同一车体系，`bev2ego` 为 4 × 4 单位阵。撤销 BEV 增强后，Occ 语义和可见性使用同一源体素索引。地图用关键帧的 `ego2global` 确定车身平面在全局 XY 上的投影。检测框以该时刻的车体系返回。官方 nuScenes JSON 以全局坐标输出，类别距离在 LiDAR 采集时刻的自车 XY 平面筛选。[Occ3D 发布方的样本位姿](https://github.com/Tsinghua-MARS-Lab/CVT-Occ/blob/main/tools/data_converter/nuscenes_occ_converter_own.py#L237-L269) · [占用标注](datasets/occ_data.py) · [地图标注](datasets/map_data.py) · [检测导出](evaluation/detection_metric.py)

@@ -12,11 +12,16 @@ from bevformer_pillars.datasets.nuscenes import NuScenesSensorDataset
 from bevformer_pillars.datasets.occ_data import LoadOcc3D
 from bevformer_pillars.datasets.transforms import (
     BEVFusionGlobalRotScaleTrans,
+    CropMultiViewImages,
     FilterLidarRange,
+    FormatMultiViewImages,
     LoadAlignedLidarSweeps,
-    LoadCroppedMultiViewImages,
+    LoadMultiViewImages,
+    MultiViewColorJitter,
+    RandomImageFlip,
     RandomLateralFlip,
     RandomPointThinning,
+    ResizeMultiViewImages,
     ToKeyEgo,
 )
 from bevformer_pillars.evaluation.detection_metric import EgoNuScenesMetric
@@ -82,13 +87,17 @@ meta_keys = (
     "occ_gt_path",
     "scene_name",
 )
-load_images = dict(
-    type=LoadCroppedMultiViewImages,
-    cameras=cameras,
-    resize_size=(800, 450),  # width, height
-    crop_size=(768, 448),
-    keep_bottom=True,
-)
+image_transforms = [
+    dict(type=LoadMultiViewImages, cameras=cameras),
+    dict(type=ResizeMultiViewImages, size=(800, 450)),  # width, height
+    dict(type=CropMultiViewImages, size=(768, 448), keep_bottom=True),
+]
+train_image_transforms = [
+    *image_transforms,
+    dict(type=MultiViewColorJitter, brightness=0.15, contrast=0.15, saturation=0.10),
+    dict(type=RandomImageFlip, prob=0.5),
+    dict(type=FormatMultiViewImages),
+]
 load_points = [
     dict(_scope_="mmdet3d", type=LoadPointsFromFile, coord_type="LIDAR", load_dim=5, use_dim=5),
     dict(
@@ -101,7 +110,6 @@ load_points = [
     ),
 ]
 to_key_ego = dict(type=ToKeyEgo)
-load_train_images = dict(load_images, flip_prob=0.5, color_jitter=(0.15, 0.15, 0.10))
 load_boxes = dict(_scope_="mmdet3d", type=LoadAnnotations3D, with_bbox_3d=True, with_label_3d=True)
 bev_transforms = [
     to_key_ego,
@@ -130,9 +138,9 @@ map_target = dict(
 )
 pack_sensor_inputs = dict(type=PackMapDetInputs, keys=["points", "img"], meta_keys=meta_keys)
 pack_detection_inputs = dict(pack_sensor_inputs, keys=["points", "img", "gt_bboxes_3d", "gt_labels_3d"])
-sensor_transforms = [load_train_images, *load_points, *bev_transforms, *point_transforms]
+sensor_transforms = [*train_image_transforms, *load_points, *bev_transforms, *point_transforms]
 detection_transforms = [
-    load_train_images,
+    *train_image_transforms,
     *load_points,
     load_boxes,
     *bev_transforms,
@@ -141,7 +149,8 @@ detection_transforms = [
 ]
 train_pipeline = [*detection_transforms, map_target, pack_detection_inputs]
 test_pipeline = [
-    load_images,
+    *image_transforms,
+    dict(type=FormatMultiViewImages),
     load_points[0],
     dict(load_points[1], test_mode=True),
     to_key_ego,

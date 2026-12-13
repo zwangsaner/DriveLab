@@ -13,9 +13,18 @@ from mmengine.registry import MODELS, TASK_UTILS, TRANSFORMS
 from mmengine.structures import InstanceData
 from bevformer_pillars.datasets.transforms import (
     BEVFusionGlobalRotScaleTrans,
+    CropMultiViewImages,
+    FormatMultiViewImages,
+    LoadAlignedLidarSweeps,
+    LoadCroppedMultiViewImages,
     LoadFullFrameMultiViewImages,
+    LoadMultiViewImages,
+    MultiViewColorJitter,
+    RandomImageFlip,
     RandomLateralFlip,
     RandomPointThinning,
+    ResizeCropMultiViewImages,
+    ResizeMultiViewImages,
 )
 from bevformer_pillars.models.encoders.view_transform import (
     project_reference_points,
@@ -26,6 +35,10 @@ from bevformer_pillars.tests.helpers import (
     build_small_model,
     image_meta,
 )
+
+
+def _sweep_loader(pipeline):
+    return next(step for step in pipeline if step.type is LoadAlignedLidarSweeps)
 
 
 def test_multisweep_pose_and_evaluation_selection(cfg, tmp_path):
@@ -67,7 +80,7 @@ def test_multisweep_pose_and_evaluation_selection(cfg, tmp_path):
         )
 
     for test_mode, pipeline in ((False, cfg.train_pipeline), (True, cfg.test_pipeline)):
-        loader = Compose([pipeline[2]])
+        loader = Compose([_sweep_loader(pipeline)])
         assert loader.transforms[0].test_mode == test_mode
         sample = dict(
             root_info,
@@ -88,7 +101,7 @@ def test_multisweep_pose_and_evaluation_selection(cfg, tmp_path):
 
 @pytest.mark.parametrize("pad", [False, True])
 def test_empty_history_has_one_padding_policy(cfg, pad):
-    loader = Compose([dict(cfg.test_pipeline[2], pad_empty_sweeps=pad, sweeps_num=2)])
+    loader = Compose([dict(_sweep_loader(cfg.test_pipeline), pad_empty_sweeps=pad, sweeps_num=2)])
     raw = torch.tensor([[0.4, 0.5, -1, 3, 7], [2.0, 0.5, -1, 8, 7]])
     for metadata in ({}, {"lidar_sweeps": []}):
         sample = dict(
@@ -111,7 +124,7 @@ def test_multisweep_points_on_bev_cell_edges(cfg, tmp_path):
     path = tmp_path / "edge_points.bin"
     raw.tofile(path)
     lidar = dict(lidar_path=str(path), lidar2sensor=pose)
-    merged = Compose([cfg.test_pipeline[2]])(
+    merged = Compose([_sweep_loader(cfg.test_pipeline)])(
         dict(
             timestamp=1.0,
             points=LiDARPoints(key.clone(), points_dim=5),
@@ -202,11 +215,17 @@ def test_fixed_crop_pixels_and_camera_visibility(cfg, tmp_path, monkeypatch, fli
         return resize(image, size, resample, box)
 
     monkeypatch.setattr(Image.Image, "resize", record_resize)
-    loader = TRANSFORMS.build(
-        dict(cfg.test_pipeline[0], cameras=tuple(sizes), flip_prob=float(flip))
-    )
-    data = loader(dict(images=images))
+    load, resize_step, crop, format_images = cfg.test_pipeline[:4]
+    load = dict(load, cameras=tuple(sizes))
+    mirror = dict(type=RandomImageFlip, prob=float(flip))
+    data = Compose([load, resize_step, crop, mirror, format_images])(dict(images=images))
+    assert resize_calls == [((800, 450), None)] * 2
+    resize_calls.clear()
+    fixed = dict(type=ResizeCropMultiViewImages, resize_size=(800, 450), crop_size=(768, 448), keep_bottom=True)
+    direct = Compose([load, fixed, mirror, format_images])(dict(images=images))
     assert resize_calls == [((768, 448), (32, 4, 1568, 900)), ((800, 450), None)]
+    np.testing.assert_array_equal(direct["img"], data["img"])
+    np.testing.assert_allclose(direct["img_aug_matrix"], data["img_aug_matrix"])
     assert data["img_shape"] == (448, 768)
     np.testing.assert_array_equal(data["view_shapes"], [(448, 768)] * 2)
     for actual, expected in zip(data["img"], expected_images):
@@ -240,15 +259,108 @@ def test_fixed_crop_pixels_and_camera_visibility(cfg, tmp_path, monkeypatch, fli
         )
 
 
-def test_saved_crop_config_without_keep_bottom_uses_center(cfg):
-    loader_cfg = dict(cfg.test_pipeline[0])
-    loader_cfg.pop("keep_bottom")
+def test_flip_then_crop_then_resize_composes_per_view_geometry(tmp_path, monkeypatch):
+    images, sources = {}, []
+    for name, w, h in (("front", 11, 7), ("left", 8, 5)):
+        pixels = np.arange(h * w * 3, dtype=np.uint8).reshape(h, w, 3)
+        path = tmp_path / f"{name}.png"
+        Image.fromarray(pixels).save(path)
+        images[name] = dict(img_path=str(path), cam2img=np.eye(3), lidar2cam=np.eye(4))
+        sources.append(pixels)
+
+    draws = iter((0.2, 0.8))
+    monkeypatch.setattr(np.random, "rand", lambda: next(draws))
+    pipeline = Compose(
+        [
+            LoadMultiViewImages(("front", "left")),
+            RandomImageFlip(prob=0.5),
+            CropMultiViewImages(size=(6, 4), keep_bottom=True),
+            ResizeMultiViewImages(size=(9, 8)),
+            FormatMultiViewImages(),
+        ]
+    )
+    data = pipeline(dict(images=images))
+    assert data["img_shape"] == (8, 9)
+    np.testing.assert_array_equal(data["view_shapes"], [(8, 9)] * 2)
+    np.testing.assert_array_equal(data["lidar2img"], [np.eye(4)[:3]] * 2)
+    for i, pixels in enumerate((sources[0][:, ::-1], sources[1])):
+        left = (pixels.shape[1] - 6) // 2
+        crop = pixels[-4:, left : left + 6]
+        expected = Image.fromarray(crop).resize((9, 8), Image.Resampling.BILINEAR)
+        np.testing.assert_array_equal(data["img"][i], expected)
+    # Original pixel centres at the top left of each selected region.
+    corners = np.array([[8, 3, 0, 1], [1, 1, 0, 1]])
+    projected = (data["img_aug_matrix"] @ corners[..., None])[..., 0]
+    np.testing.assert_allclose(projected, [[0.25, 0.5, 0, 1]] * 2)
+    np.testing.assert_allclose(data["img_aug_matrix"][:, 0, 0], [-1.5, 1.5])
+
+
+def test_loading_without_geometry_pads_after_shared_jitter(tmp_path, monkeypatch):
+    images = {}
+    for name, size in (("front", (7, 6)), ("side", (4, 3))):
+        path = tmp_path / f"{name}.png"
+        Image.new("RGB", size, (100, 100, 100)).save(path)
+        images[name] = dict(img_path=str(path), cam2img=np.eye(3), lidar2cam=np.eye(4))
+
+    factors = iter((1.2, 0.7, 1.0))
+    monkeypatch.setattr(np.random, "uniform", lambda lo, hi: next(factors))
+    pipeline = Compose(
+        [
+            LoadMultiViewImages(("side", "front")),
+            MultiViewColorJitter(brightness=0.2, contrast=0.3),
+            FormatMultiViewImages(),
+        ]
+    )
+    data = pipeline(dict(images=images))
+    np.testing.assert_array_equal(data["img_aug_matrix"], [np.eye(4)] * 2)
+    np.testing.assert_array_equal(data["view_shapes"], [(3, 4), (6, 7)])
+    side, front = data["img"]
+    np.testing.assert_array_equal(side[:3, :4], front[:3, :4])
+    assert front.min() == front.max() == 120
+    assert not side[3:].any() and not side[:, 4:].any()
+
+
+def test_saved_crop_config_without_keep_bottom_uses_center():
+    loader_cfg = dict(
+        type="bevformer_pillars.datasets.transforms.LoadCroppedMultiViewImages",
+        cameras=("front",),
+        resize_size=(800, 450),
+        crop_size=(768, 448),
+    )
     assert TRANSFORMS.build(loader_cfg).crop_box == (16, 1, 784, 449)
 
 
-def test_fixed_crop_rejects_implicit_pillow_padding(cfg):
+@pytest.mark.parametrize("flip", [False, True])
+def test_smaller_camera_output_keeps_crop_and_normalized_projection(tmp_path, flip):
+    path = tmp_path / "front.png"
+    source = Image.fromarray(np.tile(np.arange(1600, dtype=np.uint8), (900, 1))).convert("RGB")
+    source.save(path)
+    images = {"front": dict(img_path=str(path), cam2img=np.eye(3), lidar2cam=np.eye(4))}
+    loader = dict(
+        type=LoadCroppedMultiViewImages,
+        cameras=("front",),
+        resize_size=(800, 450),
+        crop_size=(768, 448),
+        keep_bottom=True,
+        flip_prob=float(flip),
+    )
+    full = TRANSFORMS.build(loader)(dict(images=images))
+    small = TRANSFORMS.build(dict(loader, output_size=(576, 336)))(dict(images=images))
+    assert small["img_shape"] == (336, 576)
+    expected = np.asarray(source.resize((576, 336), Image.Resampling.BILINEAR, box=(32, 4, 1568, 900)))
+    np.testing.assert_array_equal(small["img"][0], expected[:, ::-1] if flip else expected)
+
+    xy = torch.tensor([[30, 450], [32, 4], [600, 450], [1567, 899], [1568, 450], [800, 900]])
+    refs = torch.cat((xy, torch.ones((len(xy), 2))), dim=-1).float()[:, None]
+    full_uv, full_visible, _ = project_reference_points(refs, [full], full["img_shape"])
+    small_uv, small_visible, _ = project_reference_points(refs, [small], small["img_shape"])
+    torch.testing.assert_close(small_visible, full_visible)
+    torch.testing.assert_close(small_uv, full_uv, atol=1e-6, rtol=0)
+
+
+def test_fixed_crop_rejects_implicit_pillow_padding():
     with pytest.raises(ValueError, match="fit inside"):
-        TRANSFORMS.build(dict(cfg.test_pipeline[0], crop_size=(801, 448)))
+        ResizeCropMultiViewImages(resize_size=(800, 450), crop_size=(801, 448))
 
 
 @pytest.mark.parametrize("image_flip", [False, True])

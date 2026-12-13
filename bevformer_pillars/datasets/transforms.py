@@ -4,7 +4,7 @@ from io import BytesIO
 import numpy as np
 import torch
 from mmcv import impad
-from mmcv.transforms import BaseTransform
+from mmcv.transforms import BaseTransform, Compose
 from mmengine.fileio import get
 from mmengine.registry import TRANSFORMS
 from PIL import Image, ImageEnhance
@@ -211,117 +211,207 @@ class RandomPointThinning(BaseTransform):
 
 
 @TRANSFORMS.register_module()
-class LoadFullFrameMultiViewImages(BaseTransform):
-    """Load full keyframe images in a fixed camera order."""
+class LoadMultiViewImages(BaseTransform):
+    """Load unpadded RGB Pillow images and calibration in configuration order."""
 
-    def __init__(
-        self,
-        cameras,
-        scale=0.48,
-        flip_prob=0.0,
-        backend_args=None,
-        scale_range=None,
-        color_jitter=None,
-    ):
-        if scale <= 0 or not 0 <= flip_prob <= 1:
-            raise ValueError("Expected scale > 0 and flip_prob in [0, 1].")
+    def __init__(self, cameras, backend_args=None):
         self.cameras = tuple(cameras)
-        self.scale = scale
-        self.flip_prob = flip_prob
         self.backend_args = backend_args
-        if scale_range is not None and not (0 < scale_range[0] <= scale_range[1]):
-            raise ValueError("Expected a positive ordered scale range.")
-        if color_jitter is not None and (len(color_jitter) != 3 or any(not 0 <= s <= 1 for s in color_jitter)):
-            raise ValueError("Expected brightness, contrast and saturation strengths in [0, 1].")
-        self.scale_range = scale_range
-        self.color_jitter = color_jitter
-
-    def _view_geometry(self, source_size, scale):
-        return tuple(max(1, round(length * scale)) for length in source_size), None
-
-    @staticmethod
-    def _resize_view(image, resize_size, crop_box):
-        resample = Image.Resampling.BILINEAR
-        if crop_box is None:
-            return image.resize(resize_size, resample)
-        step_x, remainder_x = divmod(image.width, resize_size[0])
-        step_y, remainder_y = divmod(image.height, resize_size[1])
-        if remainder_x or remainder_y:
-            return image.resize(resize_size, resample).crop(crop_box)
-
-        # An integer reduction keeps the same pixel centres and filter support.
-        left, top, right, bottom = crop_box
-        return image.resize(
-            (right - left, bottom - top),
-            resample,
-            box=(left * step_x, top * step_y, right * step_x, bottom * step_y),
-        )
 
     def transform(self, results):
-        images, paths, projections, affines, view_shapes = [], [], [], [], []
-        scale = self.scale if self.scale_range is None else np.random.uniform(*self.scale_range)
-        color_factors = (
-            [] if self.color_jitter is None else [np.random.uniform(1 - s, 1 + s) for s in self.color_jitter]
-        )
+        images, paths, projections = [], [], []
         for camera in self.cameras:
             info = results["images"][camera]
             path = info["img_path"]
-            with Image.open(BytesIO(get(path, backend_args=self.backend_args))) as src:
-                width, height = src.size
-                resize_size, crop_box = self._view_geometry(src.size, scale)
-                img = self._resize_view(src.convert("RGB"), resize_size, crop_box)
-            # PIL resamples pixel centres: u' = sx * (u + 0.5) - 0.5.
-            sx, sy = resize_size[0] / width, resize_size[1] / height
-            affine = np.eye(4, dtype=np.float32)
-            affine[0, 0], affine[1, 1] = sx, sy
-            affine[0, 3], affine[1, 3] = (sx - 1) / 2, (sy - 1) / 2
-            if crop_box is not None:
-                affine[:2, 3] -= crop_box[:2]
-            w, h = img.size
-            for enhance, factor in zip(
-                (ImageEnhance.Brightness, ImageEnhance.Contrast, ImageEnhance.Color),
-                color_factors,
-            ):
-                img = enhance(img).enhance(factor)
-
-            if self.flip_prob and np.random.rand() < self.flip_prob:
-                img = img.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
-                affine[0, 0] = -sx
-                affine[0, 3] = w - 1 - affine[0, 3]
-
+            # Keep RGB decoding lazy so only the current camera needs a full-size buffer.
+            image = Image.open(BytesIO(get(path, backend_args=self.backend_args)))
+            images.append(image if image.mode == "RGB" else image.convert("RGB"))
+            paths.append(path)
             intrinsics = np.asarray(info["cam2img"], dtype=np.float32)[:3]
             extrinsics = np.asarray(info["lidar2cam"], dtype=np.float32)
             projections.append(intrinsics @ extrinsics[: intrinsics.shape[1]])
-            paths.append(path)
-            images.append(np.array(img))
-            affines.append(affine)
-            view_shapes.append((h, w))
 
-        # Only variable-sized full-frame views need padding before stacking.
-        max_h, max_w = np.max(view_shapes, axis=0)
-        results["img"] = [
-            img if (h, w) == (max_h, max_w) else impad(img, shape=(max_h, max_w))
-            for img, (h, w) in zip(images, view_shapes)
-        ]
         results.update(
+            img=images,
             img_path=paths,
-            img_shape=(max_h, max_w),
             num_views=len(images),
-            view_shapes=np.asarray(view_shapes),
             lidar2img=np.stack(projections),
-            img_aug_matrix=np.stack(affines),
+            img_aug_matrix=np.repeat(np.eye(4, dtype=np.float32)[None], len(images), axis=0),
         )
         results.setdefault("lidar_aug_matrix", np.eye(4, dtype=np.float32))
         return results
 
 
-@TRANSFORMS.register_module()
-class LoadCroppedMultiViewImages(LoadFullFrameMultiViewImages):
-    """Load a fixed crop defined in resized full-frame coordinates.
+def _image_size(size):
+    if len(size) != 2 or any(not isinstance(n, (int, np.integer)) or n < 1 for n in size):
+        raise ValueError("Expected a positive integer (width, height) size.")
+    return tuple(size)
 
-    Sizes are (width, height). The vertical crop is centred by default.
-    With keep_bottom=True the entire excess height is removed from the top.
-    """
+
+def _resize_view(image, matrix, size, box=None):
+    # PIL boxes use pixel edges. Compose the corresponding pixel-centre affine.
+    left, top, right, bottom = box or (0, 0, *image.size)
+    sx, sy = size[0] / (right - left), size[1] / (bottom - top)
+    matrix[0] *= sx
+    matrix[1] *= sy
+    matrix[0, 3] += (0.5 - left) * sx - 0.5
+    matrix[1, 3] += (0.5 - top) * sy - 0.5
+    return image.resize(size, Image.Resampling.BILINEAR, box=box)
+
+
+@TRANSFORMS.register_module()
+class ResizeMultiViewImages(BaseTransform):
+    """Resize to (width, height) or share one scale across all cameras."""
+
+    def __init__(self, size=None, scale=None, scale_range=None):
+        if sum(value is not None for value in (size, scale, scale_range)) != 1:
+            raise ValueError("Specify one of size, scale or scale_range.")
+        if scale is not None and scale <= 0:
+            raise ValueError("Expected scale > 0.")
+        if scale_range is not None and not (0 < scale_range[0] <= scale_range[1]):
+            raise ValueError("Expected a positive ordered scale range.")
+        self.size = _image_size(size) if size is not None else None
+        self.scale = scale
+        self.scale_range = scale_range
+
+    def transform(self, results):
+        scale = self.scale if self.scale_range is None else np.random.uniform(*self.scale_range)
+        for i, image in enumerate(results["img"]):
+            size = self.size or tuple(max(1, round(n * scale)) for n in image.size)
+            results["img"][i] = _resize_view(image, results["img_aug_matrix"][i], size)
+        return results
+
+
+def _crop_box(source, size, keep_bottom):
+    dx, dy = source[0] - size[0], source[1] - size[1]
+    if dx < 0 or dy < 0:
+        raise ValueError("The crop must fit inside the image.")
+    left, top = dx // 2, dy if keep_bottom else dy // 2
+    return left, top, left + size[0], top + size[1]
+
+
+def _crop_view(image, matrix, box):
+    matrix[:2, 3] -= box[:2]
+    return image.crop(box)
+
+
+@TRANSFORMS.register_module()
+class CropMultiViewImages(BaseTransform):
+    """Take a centred or bottom-aligned (width, height) crop without resampling."""
+
+    def __init__(self, size, keep_bottom=False):
+        self.size = _image_size(size)
+        self.keep_bottom = keep_bottom
+
+    def transform(self, results):
+        for i, image in enumerate(results["img"]):
+            box = _crop_box(image.size, self.size, self.keep_bottom)
+            results["img"][i] = _crop_view(image, results["img_aug_matrix"][i], box)
+        return results
+
+
+@TRANSFORMS.register_module()
+class ResizeCropMultiViewImages(BaseTransform):
+    """Resample a fixed crop of the resized frame directly to the output size."""
+
+    def __init__(self, resize_size, crop_size, keep_bottom=False, output_size=None):
+        self.resize_size = _image_size(resize_size)
+        self.crop_size = _image_size(crop_size)
+        self.output_size = self.crop_size if output_size is None else _image_size(output_size)
+        self.crop_box = _crop_box(self.resize_size, self.crop_size, keep_bottom)
+
+    def transform(self, results):
+        left, top, right, bottom = self.crop_box
+        width, height = self.resize_size
+        for i, image in enumerate(results["img"]):
+            matrix = results["img_aug_matrix"][i]
+            w, h = image.size
+            # Noninteger reductions need the full resize to keep PIL's sampling phase.
+            if self.output_size == self.crop_size and (w % width or h % height):
+                resized = _resize_view(image, matrix, self.resize_size)
+                results["img"][i] = _crop_view(resized, matrix, self.crop_box)
+            else:
+                dx, dy = w / width, h / height
+                box = left * dx, top * dy, right * dx, bottom * dy
+                results["img"][i] = _resize_view(image, matrix, self.output_size, box)
+        return results
+
+
+@TRANSFORMS.register_module()
+class MultiViewColorJitter(BaseTransform):
+    """Apply the same sampled brightness, contrast and saturation to every camera."""
+
+    def __init__(self, brightness=0.0, contrast=0.0, saturation=0.0):
+        self.strengths = (brightness, contrast, saturation)
+        if any(not 0 <= s <= 1 for s in self.strengths):
+            raise ValueError("Expected brightness, contrast and saturation strengths in [0, 1].")
+
+    def transform(self, results):
+        factors = [np.random.uniform(1 - s, 1 + s) for s in self.strengths]
+        for i, image in enumerate(results["img"]):
+            for enhance, factor in zip((ImageEnhance.Brightness, ImageEnhance.Contrast, ImageEnhance.Color), factors):
+                image = enhance(image).enhance(factor)
+            results["img"][i] = image
+        return results
+
+
+@TRANSFORMS.register_module()
+class RandomImageFlip(BaseTransform):
+    """Flip each camera independently around the centre of its valid width."""
+
+    def __init__(self, prob=0.5):
+        if not 0 <= prob <= 1:
+            raise ValueError("Expected prob in [0, 1].")
+        self.prob = prob
+
+    def transform(self, results):
+        for i, image in enumerate(results["img"]):
+            if self.prob and np.random.rand() < self.prob:
+                results["img"][i] = image.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+                matrix = results["img_aug_matrix"][i]
+                matrix[0] *= -1
+                matrix[0, 3] += image.width - 1
+        return results
+
+
+@TRANSFORMS.register_module()
+class FormatMultiViewImages(BaseTransform):
+    """Convert to arrays once, padding only after all per-camera transforms."""
+
+    def transform(self, results):
+        images = results["img"]
+        shapes = np.asarray([(image.height, image.width) for image in images])
+        canvas = tuple(shapes.max(axis=0))
+        for i, image in enumerate(images):
+            pixels = np.array(image)
+            images[i] = pixels if pixels.shape[:2] == canvas else impad(pixels, shape=canvas)
+        results.update(img_shape=canvas, view_shapes=shapes)
+        return results
+
+
+def _legacy_image_steps(cameras, backend_args, geometry, color_jitter, flip_prob):
+    steps = [LoadMultiViewImages(cameras, backend_args), geometry]
+    if color_jitter is not None:
+        brightness, contrast, saturation = color_jitter
+        steps.append(MultiViewColorJitter(brightness, contrast, saturation))
+    if flip_prob:
+        steps.append(RandomImageFlip(flip_prob))
+    steps.append(FormatMultiViewImages())
+    return steps
+
+
+@TRANSFORMS.register_module()
+class LoadFullFrameMultiViewImages(Compose):
+    """Compatibility pipeline for saved full-frame configurations."""
+
+    def __init__(self, cameras, scale=0.48, flip_prob=0.0, backend_args=None, scale_range=None, color_jitter=None):
+        resize = ResizeMultiViewImages(scale=scale if scale_range is None else None, scale_range=scale_range)
+        super().__init__(_legacy_image_steps(cameras, backend_args, resize, color_jitter, flip_prob))
+
+
+@TRANSFORMS.register_module()
+class LoadCroppedMultiViewImages(Compose):
+    """Compatibility pipeline for saved fixed-crop configurations."""
 
     def __init__(
         self,
@@ -332,23 +422,8 @@ class LoadCroppedMultiViewImages(LoadFullFrameMultiViewImages):
         backend_args=None,
         color_jitter=None,
         keep_bottom=False,
+        output_size=None,
     ):
-        super().__init__(
-            cameras,
-            flip_prob=flip_prob,
-            backend_args=backend_args,
-            color_jitter=color_jitter,
-        )
-        for size in (resize_size, crop_size):
-            if len(size) != 2 or any(not isinstance(n, (int, np.integer)) or n < 1 for n in size):
-                raise ValueError("Expected positive integer (width, height) sizes.")
-        if any(c > r for c, r in zip(crop_size, resize_size)):
-            raise ValueError("crop_size must fit inside resize_size.")
-        self.resize_size = tuple(resize_size)
-        left = (resize_size[0] - crop_size[0]) // 2
-        excess_height = resize_size[1] - crop_size[1]
-        top = excess_height if keep_bottom else excess_height // 2
-        self.crop_box = (left, top, left + crop_size[0], top + crop_size[1])
-
-    def _view_geometry(self, source_size, scale):
-        return self.resize_size, self.crop_box
+        crop = ResizeCropMultiViewImages(resize_size, crop_size, keep_bottom, output_size)
+        self.crop_box = crop.crop_box
+        super().__init__(_legacy_image_steps(cameras, backend_args, crop, color_jitter, flip_prob))

@@ -13,6 +13,7 @@ from mmengine.fileio import dump
 from mmengine.registry import DATASETS, MODELS
 from mmengine.structures import InstanceData, PixelData
 from bevformer_pillars.datasets.nuscenes import SceneSequentialSampler
+from bevformer_pillars.datasets.transforms import CropMultiViewImages, FormatMultiViewImages, RandomImageFlip
 from bevformer_pillars.engine.task_runner import configure_task_data
 from bevformer_pillars.models.encoders.temporal_attention import (
     align_previous_bev,
@@ -185,12 +186,10 @@ def test_temporal_dataset_pairs_and_scene_sampler(temporal_cfg, tmp_path, monkey
         dict(metainfo=dict(categories={"car": 0}), data_list=rows),
         tmp_path / "samples.pkl",
     )
-    image_loader = dict(
-        cfg.test_pipeline[0],
-        cameras=("cam",),
-        resize_size=(100, 64),
-        crop_size=(96, 64),
-    )
+    camera = [
+        dict(cfg.test_pipeline[0], cameras=("cam",)),
+        dict(type=CropMultiViewImages, size=(96, 64)),
+    ]
     packer = dict(cfg.test_pipeline[-1], keys=["img"])
     history_packer = dict(cfg.history_pipeline[-1])
     key_ego = cfg.to_key_ego
@@ -200,8 +199,14 @@ def test_temporal_dataset_pairs_and_scene_sampler(temporal_cfg, tmp_path, monkey
             data_root=str(tmp_path),
             ann_file="samples.pkl",
             data_prefix=dict(pts="", cam=""),
-            pipeline=[image_loader, key_ego, packer],
-            history_pipeline=[dict(image_loader, flip_prob=1), key_ego, history_packer],
+            pipeline=[*camera, dict(type=FormatMultiViewImages), key_ego, packer],
+            history_pipeline=[
+                *camera,
+                dict(type=RandomImageFlip, prob=1),
+                dict(type=FormatMultiViewImages),
+                key_ego,
+                history_packer,
+            ],
             history_stride=lag,
         )
     )

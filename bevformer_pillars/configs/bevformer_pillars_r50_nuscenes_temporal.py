@@ -17,10 +17,10 @@ from mmdet3d.datasets.transforms import Pack3DDetInputs
 with read_base():
     from ._base_.nuscenes_data import (
         dataset,
-        load_train_images,
         meta_keys,
         nuscenes_version,
         to_key_ego,
+        train_image_transforms,
     )
     from .bevformer_pillars_r50_nuscenes_single_scale import (
         bbox_voxel_size,
@@ -73,7 +73,7 @@ model = dict(
 # Shuffled anchors carry the sampled history frame's cameras and calibration.
 # The normal pipeline supplies all three targets for the current frame only.
 history_pipeline = [
-    load_train_images,
+    *train_image_transforms,
     to_key_ego,
     dict(
         _scope_="mmdet3d",

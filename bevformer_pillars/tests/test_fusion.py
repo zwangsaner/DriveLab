@@ -12,6 +12,7 @@ from mmengine.dataset import Compose, pseudo_collate
 from mmengine.registry import DATASETS, MODELS
 from mmengine.structures import InstanceData, PixelData
 from PIL import Image
+from bevformer_pillars.datasets.transforms import FilterLidarRange, ToKeyEgo
 from bevformer_pillars.models.encoders import view_transform
 from bevformer_pillars.models.encoders.image_fpn import GeneralizedLSSFPN
 from bevformer_pillars.models.encoders.view_transform import (
@@ -379,9 +380,11 @@ def test_default_model_on_nuscenes_demo(cfg):
     dataset = DATASETS.build(dataset_cfg)
 
     train_dataset = DATASETS.build(dict(dataset_cfg, test_mode=False))
-    data = Compose(cfg.train_pipeline[:4])(train_dataset.get_data_info(0))
+    steps = [step.type for step in cfg.train_pipeline]
+    start, stop = steps.index(ToKeyEgo), steps.index(FilterLidarRange)
+    data = Compose(cfg.train_pipeline[:start])(train_dataset.get_data_info(0))
     raw_centres = data["gt_bboxes_3d"].gravity_center.clone()
-    data = Compose(cfg.train_pipeline[4:7])(data)
+    data = Compose(cfg.train_pipeline[start:stop])(data)
     assert data["bev_frame"] == "ego" and data["bev_reference_sensor"] == "LIDAR_TOP"
     np.testing.assert_array_equal(data["bev2ego"], np.eye(4))
     centres = data["gt_bboxes_3d"].gravity_center
