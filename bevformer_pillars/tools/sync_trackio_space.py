@@ -26,7 +26,7 @@ def _bundle_frontend_scripts(entry, code):
     if code.count(preload) != 1:
         raise ValueError("The installed Trackio frontend changed its module preload helper")
     code = code.replace(preload, preload + b'n=n?.filter(path=>path.endsWith(".css"));')
-    with TemporaryDirectory(prefix="adtask-trackio-frontend-") as temporary:
+    with TemporaryDirectory(prefix="drivetasklab-trackio-frontend-") as temporary:
         assets = Path(temporary) / "assets"
         shutil.copytree(entry.parent, assets)
         (assets / entry.name).write_bytes(code)
@@ -99,14 +99,24 @@ def _snapshot(store, project, database):
         copy.execute("UPDATE configs SET config = json_remove(CAST(config AS TEXT), '$._Command')")
         copy.commit()
         media = {}
-        for (row,) in copy.execute("SELECT metrics FROM metrics WHERE instr(metrics, 'trackio.object3d') > 0"):
+        allowed_media = {
+            "trackio.object3d": {".glb"},
+            "trackio.image": {".png", ".jpg", ".jpeg", ".webp"},
+        }
+        for (row,) in copy.execute(
+            "SELECT metrics FROM metrics WHERE instr(metrics, 'trackio.object3d') > 0 OR instr(metrics, 'trackio.image') > 0"
+        ):
             for preview in json.loads(row).values():
-                if not isinstance(preview, dict) or preview.get("_type") != "trackio.object3d":
+                if not isinstance(preview, dict) or preview.get("_type") not in allowed_media:
                     continue
                 relative = Path(preview["file_path"])
                 path = (media_root / relative).resolve(strict=True)
-                if relative.is_absolute() or ".." in relative.parts or path.suffix != ".glb":
-                    raise ValueError(f"Invalid GLB path in Trackio: {relative}")
+                if (
+                    relative.is_absolute()
+                    or ".." in relative.parts
+                    or path.suffix.lower() not in allowed_media[preview["_type"]]
+                ):
+                    raise ValueError(f"Invalid media path in Trackio: {relative}")
                 media[f"snapshot/media/{path.relative_to(project_root).as_posix()}"] = path
     if last_row is None:
         raise ValueError(f"Trackio project {project} has no metrics")
@@ -118,7 +128,10 @@ def _sync(args):
     state_path = args.state.resolve()
     state_path.parent.mkdir(parents=True, exist_ok=True)
     destination = dict(project=args.project, space_id=args.space_id)
-    with state_path.with_suffix(".lock").open("a") as lock, TemporaryDirectory(prefix="adtask-trackio-") as temporary:
+    with (
+        state_path.with_suffix(".lock").open("a") as lock,
+        TemporaryDirectory(prefix="drivetasklab-trackio-") as temporary,
+    ):
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         state = json.loads(state_path.read_text()) if state_path.exists() else {}
         if state and state["destination"] != destination:

@@ -12,6 +12,7 @@ from mmengine.visualization import LocalVisBackend
 from torch.optim import AdamW
 
 from bevformer_pillars.engine.task_runner import BEVTaskRunner
+from bevformer_pillars.engine.trackio_hook import TrackioHook
 from mmdet3d.visualization import Det3DLocalVisualizer
 
 default_scope = "mmengine"
@@ -51,6 +52,7 @@ default_hooks = dict(
     param_scheduler=dict(type=ParamSchedulerHook),
     checkpoint=dict(type=CheckpointHook, interval=1),
     sampler_seed=dict(type=DistSamplerSeedHook),
+    trackio=dict(type=TrackioHook),
 )
 visualizer = dict(
     _scope_="mmdet3d",

@@ -1,190 +1,105 @@
-"""Render a fixed PanoBench validation frame from an ADTask checkpoint."""
+"""Render fixed validation frame per-task BEV visuals and 3D GLBs from a DriveTaskLab checkpoint."""
 
 import argparse
 from pathlib import Path
 
-import numpy as np
 import torch
-from matplotlib.backends.backend_agg import FigureCanvasAgg
-from matplotlib.collections import LineCollection
-from matplotlib.colors import ListedColormap
-from matplotlib.figure import Figure
-from matplotlib.lines import Line2D
-from matplotlib.patches import Patch
 from mmengine.config import Config
 from mmengine.dataset import pseudo_collate
 from mmengine.registry import DATASETS, METRICS, MODELS, TRANSFORMS, init_default_scope
 from mmengine.runner import load_checkpoint
 
 from bevformer_pillars.datasets.map_data import MAP_CLASSES
+from bevformer_pillars.engine.bev_vis import (
+    DEFAULT_BOX_COLOR as BOX_COLOR,
+    DETECTION_CLASSES,
+    MAP_COLORS,
+    PANOBENCH_OCC_COLORS as OCC_COLORS,
+    PANOBENCH_OCC_NAMES as OCC_NAMES,
+    POINT_COLOR,
+    render_detection_bev,
+    render_multitask_bev,
+    render_occupancy_bev,
+    render_vector_map_bev,
+    resolve_occ_palette,
+    top_occupancy,
+)
 from bevformer_pillars.engine.task_runner import configure_task_data
-from bevformer_pillars.tools.panobench_scene import write_scene
-
-BOX_COLOR = "#007E8A"
-POINT_COLOR = "#748296"
-MAP_COLORS = ("#4B65BD", "#A9448F", "#BA661D")
-OCC_NAMES = (
-    "Free",
-    "Barrier",
-    "Bicycle",
-    "Bus",
-    "Car",
-    "Construction vehicle",
-    "Motorcycle",
-    "Pedestrian",
-    "Traffic cone",
-    "Trailer",
-    "Truck",
-    "Drivable surface",
-    "Other flat",
-    "Sidewalk",
-    "Terrain",
-    "Manmade",
-    "Vegetation",
-    "Unobserved",
-)
-OCC_COLORS = (
-    "#F1F4F7",
-    "#AD775D",
-    "#F7D05D",
-    "#CA6154",
-    "#118387",
-    "#D78638",
-    "#C39BDE",
-    "#AF4980",
-    "#EFAC59",
-    "#624F9D",
-    "#4F65A0",
-    "#9CB5D1",
-    "#A9B2BB",
-    "#D7C2A1",
-    "#BA9878",
-    "#637284",
-    "#4E8F58",
-    "#26364A",
+from bevformer_pillars.engine.vis_3d_cam import (
+    extract_multiview_images,
+    render_camera_projections,
+    write_multitask_glb,
 )
 
-
-def _occ_palette(class_groups):
-    if class_groups is None:
-        return OCC_NAMES, OCC_COLORS
-    names = tuple(name.replace("_", " ").capitalize() for name, _ in class_groups)
-    colors = tuple(OCC_COLORS[labels[0]] for _, labels in class_groups)
-    return (*names, OCC_NAMES[-1]), (*colors, OCC_COLORS[-1])
+__all__ = ["BOX_COLOR", "MAP_COLORS", "OCC_COLORS", "OCC_NAMES", "POINT_COLOR", "main", "top_occupancy"]
 
 
-def top_occupancy(labels, valid, num_classes=len(OCC_NAMES) - 1):
-    """Select the highest visible occupied voxel in each XY column."""
-    surface = np.where(valid.any(axis=-1), 0, num_classes)
-    for z in range(labels.shape[-1]):
-        slab = labels[..., z]
-        occupied = valid[..., z] & (slab > 0) & (slab < num_classes)
-        np.copyto(surface, slab, where=occupied)
-    return surface
+def _bounds_xy(values):
+    seq = [float(v) for v in (values.tolist() if hasattr(values, "tolist") else values)]
+    return (seq[0], seq[1], seq[3], seq[4])
 
 
-def _draw_detection(axis, points, boxes):
-    axis.scatter(points[:, 0], points[:, 1], s=0.35, c=POINT_COLOR, alpha=0.35, linewidths=0)
-    if len(boxes):
-        polygons = boxes.corners[:, [0, 3, 7, 4, 0], :2].numpy()
-        axis.add_collection(LineCollection(polygons, colors=BOX_COLOR, linewidths=1.1))
+def _write_bev_figures(
+    output_target: Path,
+    *,
+    det_payload,
+    map_payload,
+    occ_payload,
+    points,
+    score_thr: float,
+    header_meta: str,
+    write_per_task: bool,
+):
+    occ_roi_xy = None
+    if occ_payload is not None:
+        gr = occ_payload["grid_range"]
+        occ_roi_xy = (float(gr[0]), float(gr[1]), float(gr[3]), float(gr[4]))
 
-
-def _draw_map(axis, vectors):
-    colors = [MAP_COLORS[label] for label in vectors.labels.tolist()]
-    axis.add_collection(LineCollection(vectors.points.numpy(), colors=colors, linewidths=1.3))
-
-
-def _render(args, frame, pred, map_gt, occ_gt, occ_names, occ_colors):
-    valid = occ_gt != 255
-    occ_pred = pred.pred_occ_semantics.numpy()
-    if occ_pred.shape != occ_gt.shape:
-        raise ValueError(f"Mismatched prediction and target shapes: {occ_pred.shape}, {occ_gt.shape}.")
-    surfaces = [top_occupancy(labels, valid, len(occ_names) - 1) for labels in (occ_gt, occ_pred)]
-    xmin, ymin, _, xmax, ymax, _ = pred.occ_grid_range
-
-    figure = Figure(figsize=(15, 7.7), dpi=145, facecolor="#F4F7FB")
-    FigureCanvasAgg(figure)
-    axes = figure.subplots(2, 3, sharex=True, sharey=True)
-    figure.subplots_adjust(left=0.071, right=0.973, top=0.81, bottom=0.22, wspace=0.16, hspace=0.25)
-    figure.text(0.071, 0.938, "BEV prediction review", fontsize=24, color="#17283E", weight="bold")
-    figure.text(
-        0.072,
-        0.886,
-        f"PanoBench-nuScenes · 0.2 m · {args.label or args.checkpoint.name} · Frame {pred.token[:8]}"
-        f" · Box and line scores ≥ {args.score:g}",
-        fontsize=10,
-        color="#465771",
-    )
-
-    points = frame["inputs"]["points"].numpy()
-    near = (points[:, 0] >= xmin) & (points[:, 0] < xmax) & (points[:, 1] >= ymin) & (points[:, 1] < ymax)
-    ground_boxes = frame["data_samples"].eval_ann_info["gt_bboxes_3d"]
-    det = pred.pred_instances_3d
-    vectors = pred.pred_map_vectors
-    selected_lines = vectors[vectors.scores >= args.score]
-    _draw_detection(axes[0, 0], points[near], ground_boxes)
-    _draw_detection(axes[1, 0], points[near], det.bboxes_3d[det.scores_3d >= args.score])
-    _draw_map(axes[0, 1], map_gt)
-    _draw_map(axes[1, 1], selected_lines)
-    if len(selected_lines) == 0:
-        axis = axes[1, 1]
-        axis.text(
-            0.5,
-            0.5,
-            "0 lines at this score",
-            transform=axis.transAxes,
-            ha="center",
-            va="center",
-            color="#53647A",
-            fontsize=10,
+    if write_per_task:
+        output_target.mkdir(parents=True, exist_ok=True)
+        if det_payload is not None:
+            render_detection_bev(
+                **det_payload,
+                points=points,
+                score_thr=score_thr,
+                occ_roi_xy=occ_roi_xy,
+                header_meta=header_meta,
+                output_path=output_target / "detection_bev.png",
+            )
+        if map_payload is not None:
+            render_vector_map_bev(
+                **map_payload,
+                score_thr=score_thr,
+                occ_roi_xy=occ_roi_xy,
+                header_meta=header_meta,
+                output_path=output_target / "vector_map_bev.png",
+            )
+        if occ_payload is not None:
+            render_occupancy_bev(
+                **occ_payload,
+                header_meta=header_meta,
+                output_path=output_target / "occupancy_bev.png",
+            )
+        if sum(p is not None for p in (det_payload, map_payload, occ_payload)) >= 2:
+            render_multitask_bev(
+                detection=det_payload,
+                vector_map=map_payload,
+                occupancy=occ_payload,
+                points=points,
+                score_thr=score_thr,
+                header_meta=header_meta,
+                output_path=output_target / "multitask_bev.png",
+            )
+    else:
+        render_multitask_bev(
+            detection=det_payload,
+            vector_map=map_payload,
+            occupancy=occ_payload,
+            points=points,
+            score_thr=score_thr,
+            header_meta=header_meta,
+            output_path=output_target,
         )
-    for axis, surface in zip(axes[:, 2], surfaces):
-        axis.imshow(
-            surface.T,
-            extent=(xmin, xmax, ymin, ymax),
-            origin="lower",
-            interpolation="nearest",
-            cmap=ListedColormap(occ_colors),
-            vmin=-0.5,
-            vmax=len(occ_colors) - 0.5,
-        )
-    for axis, title in zip(axes[0], ("3D boxes", "Vector map", "Semantic occupancy · top view")):
-        axis.set_title(title, loc="left", color="#17283E", fontsize=12, weight="bold", pad=9)
-    for index, axis in enumerate(axes.flat):
-        axis.set(xlim=(xmin, xmax), ylim=(ymin, ymax), aspect="equal", facecolor="white")
-        axis.set_xticks(np.linspace(xmin, xmax, 5))
-        axis.set_yticks(np.linspace(ymin, ymax, 3))
-        axis.tick_params(labelsize=8, colors="#53647A", length=0, pad=4)
-        if index % 3 != 2:
-            axis.grid(color="#CDD8E5", linewidth=0.6, alpha=0.65)
-        for spine in axis.spines.values():
-            spine.set_color("#C6D2E0")
-    axes[0, 0].set_ylabel("Ground truth\nLeft y (m)", color="#17283E", fontsize=10)
-    axes[1, 0].set_ylabel("Prediction\nLeft y (m)", color="#17283E", fontsize=10)
-    figure.text(0.52, 0.185, "Forward x (m)", ha="center", color="#53647A", fontsize=9)
-
-    lines = [
-        Line2D([], [], color=BOX_COLOR, label="3D box"),
-        Line2D([], [], marker=".", linestyle="none", color=POINT_COLOR, label="LiDAR"),
-    ]
-    lines.extend(
-        Line2D([], [], color=color, label=name.replace("_", " ")) for color, name in zip(MAP_COLORS, MAP_CLASSES)
-    )
-    figure.legend(handles=lines, loc="lower center", bbox_to_anchor=(0.52, 0.114), ncol=5, frameon=False, fontsize=9)
-    markers = [Patch(color=occ_colors[i], label=occ_names[i]) for i in np.unique(surfaces)]
-    figure.legend(
-        handles=markers,
-        loc="lower center",
-        bbox_to_anchor=(0.52, 0.025),
-        ncol=min(8, len(markers)),
-        frameon=False,
-        fontsize=8,
-    )
-    args.output.parent.mkdir(parents=True, exist_ok=True)
-    temporary = args.output.with_suffix(".tmp.png")
-    figure.savefig(temporary, format="png")
-    temporary.replace(args.output)
 
 
 def main():
@@ -196,7 +111,14 @@ def main():
     parser.add_argument("--score", type=float, default=0.25)
     parser.add_argument("--label")
     parser.add_argument(
-        "--object3d", action="store_true", help="Write reference and prediction GLBs in the output directory"
+        "--object3d",
+        action="store_true",
+        help="Write reference/prediction GLBs and per-task BEV PNGs in the output directory",
+    )
+    parser.add_argument(
+        "--per-task",
+        action="store_true",
+        help="Write separate detection/map/occupancy BEV PNGs into the output directory",
     )
     args = parser.parse_args()
 
@@ -208,47 +130,146 @@ def main():
     )
     # MMEngine selects the subset after initialization. Parse the selected labels before ToKeyEgo.
     record = dataset.data_list[0]
-    record["eval_ann_info"] = dataset.parse_ann_info(record)
+    has_det = cfg.model.get("bbox_head") is not None
+    has_map = cfg.model.get("map_head") is not None
+    has_occ = cfg.model.get("occ_head") is not None
+    if has_det:
+        record["eval_ann_info"] = dataset.parse_ann_info(record)
     frame = dataset[0]
     model = MODELS.build(cfg.model).eval()
     load_checkpoint(model, str(args.checkpoint), map_location="cpu", strict=True)
     with torch.inference_mode():
         pred = model.test_step(pseudo_collate([frame]))[0]
-    map_cfg = next(c for c in cfg.val_evaluator if getattr(c.type, "__name__", str(c.type)).endswith("VectorMapMetric"))
-    map_gt, _ = METRICS.build(map_cfg).targets.annotations(pred.metainfo)
-    occ_loader = TRANSFORMS.build(cfg.occ_target)
-    occ_gt = occ_loader.annotations(pred.metainfo).numpy()
-    occ_names, occ_colors = _occ_palette(getattr(occ_loader, "class_groups", None))
+
+    points = frame["inputs"]["points"].numpy() if "points" in frame["inputs"] else None
+    images_rgb = extract_multiview_images(frame, 0)
+    header_meta = f"{args.label or args.checkpoint.name} · Frame {str(pred.token)[:8]}"
+
+    det_payload = None
+    ground_boxes = None
+    if has_det and hasattr(pred, "pred_instances_3d"):
+        ann = frame["data_samples"].eval_ann_info or {}
+        ground_boxes = ann.get("gt_bboxes_3d")
+        gt_labels = ann.get("gt_labels_3d")
+        coder = getattr(model.bbox_head, "bbox_coder", None)
+        det_range = getattr(coder, "post_center_range", None) or cfg.get(
+            "point_cloud_range", (-30.0, -30.0, -1.0, 80.0, 30.0, 5.4)
+        )
+        det = pred.pred_instances_3d
+        det_payload = dict(
+            gt_boxes=ground_boxes,
+            gt_labels=gt_labels,
+            pred_boxes=det.bboxes_3d,
+            pred_labels=getattr(det, "labels_3d", None),
+            pred_scores=getattr(det, "scores_3d", None),
+            bounds_xy=_bounds_xy(det_range),
+            class_names=tuple(dataset.metainfo.get("classes", DETECTION_CLASSES)),
+        )
+
+    map_payload = None
+    map_gt = None
+    if has_map and hasattr(pred, "pred_map_vectors"):
+        map_cfg = next(
+            c for c in cfg.val_evaluator if getattr(c.type, "__name__", str(c.type)).endswith("VectorMapMetric")
+        )
+        map_metric = METRICS.build(map_cfg)
+        res = map_metric.targets.annotations(pred.metainfo)
+        map_gt = res[0] if isinstance(res, tuple) else res
+        b = map_metric.targets.patch.bounds
+        map_payload = dict(
+            gt_vectors=map_gt,
+            pred_vectors=pred.pred_map_vectors,
+            bounds_xy=(float(b[0]), float(b[1]), float(b[2]), float(b[3])),
+            map_classes=MAP_CLASSES,
+        )
+
+    occ_payload = None
+    occ_gt = None
+    occ_names, occ_colors, free_class = OCC_NAMES, OCC_COLORS, 0
+    if has_occ and hasattr(pred, "pred_occ_semantics"):
+        occ_loader = TRANSFORMS.build(cfg.occ_target)
+        occ_gt = occ_loader.annotations(pred.metainfo).numpy()
+        class_groups = getattr(occ_loader, "class_groups", None)
+        num_classes = cfg.model.occ_head.get("num_classes", 18)
+        free_class = cfg.model.occ_head.get("free_class", 0 if class_groups is not None else 17)
+        occ_names, occ_colors, free_class = resolve_occ_palette(
+            class_groups, num_classes=num_classes, free_class=free_class
+        )
+        grid_range = pred.get("occ_grid_range") or occ_loader.output_grid_range
+        occ_payload = dict(
+            occ_gt=occ_gt,
+            occ_pred=pred.pred_occ_semantics.numpy(),
+            grid_range=grid_range,
+            class_groups=class_groups,
+            num_classes=num_classes,
+            free_class=free_class,
+        )
+
     if args.object3d:
         args.output.mkdir(parents=True, exist_ok=True)
-        det = pred.pred_instances_3d
-        vectors = pred.pred_map_vectors
-        valid = occ_gt != 255
-        points = frame["inputs"]["points"].numpy()
-        ground_boxes = frame["data_samples"].eval_ann_info["gt_bboxes_3d"]
-        layers = (
-            ("ground_truth.glb", ground_boxes, map_gt, occ_gt),
-            (
-                "prediction.glb",
-                det.bboxes_3d[det.scores_3d >= args.score],
-                vectors[vectors.scores >= args.score],
-                pred.pred_occ_semantics.numpy(),
-            ),
+        _write_bev_figures(
+            args.output,
+            det_payload=det_payload,
+            map_payload=map_payload,
+            occ_payload=occ_payload,
+            points=points,
+            score_thr=args.score,
+            header_meta=header_meta,
+            write_per_task=True,
         )
-        for filename, boxes, lines, labels in layers:
-            write_scene(
+        if images_rgb is not None:
+            render_camera_projections(
+                images_rgb=images_rgb,
+                metainfo=pred.metainfo,
+                detection=det_payload,
+                vector_map=map_payload,
+                occupancy=occ_payload,
+                score_thr=args.score,
+                header_meta=header_meta,
+                output_path=args.output / "camera_projection.png",
+            )
+        det_keep = pred.pred_instances_3d.scores_3d >= args.score if has_det else None
+        det_pred = pred.pred_instances_3d.bboxes_3d[det_keep] if has_det else None
+        det_pred_labels = pred.pred_instances_3d.labels_3d[det_keep] if has_det else None
+        map_pred = pred.pred_map_vectors[pred.pred_map_vectors.scores >= args.score] if has_map else None
+        occ_pred = pred.pred_occ_semantics.numpy() if has_occ else None
+        valid = (occ_gt != 255) if occ_gt is not None else None
+        occ_bounds = occ_payload["grid_range"] if occ_payload is not None else None
+        layers = (
+            ("ground_truth.glb", ground_boxes, det_payload["gt_labels"] if det_payload else None, map_gt, occ_gt),
+            ("prediction.glb", det_pred, det_pred_labels, map_pred, occ_pred),
+        )
+        for filename, boxes, b_labels, lines, labels in layers:
+            write_multitask_glb(
                 args.output / filename,
-                points,
-                boxes,
-                lines,
-                labels,
-                valid,
-                pred.occ_grid_range,
-                palette=(BOX_COLOR, POINT_COLOR, MAP_COLORS, occ_colors, occ_names),
-                sample=pred.token,
+                points=points,
+                boxes=boxes,
+                box_labels=b_labels,
+                class_names=det_payload["class_names"] if det_payload else DETECTION_CLASSES,
+                det_bounds_xy=det_payload["bounds_xy"] if det_payload else None,
+                vectors=lines,
+                map_bounds_xy=map_payload["bounds_xy"] if map_payload else None,
+                occ_labels=labels,
+                occ_valid=valid,
+                occ_bounds=occ_bounds,
+                occ_colors=occ_colors,
+                occ_names=occ_names,
+                free_class=free_class,
+                images_rgb=images_rgb,
+                metainfo=pred.metainfo,
+                sample_token=pred.token,
             )
     else:
-        _render(args, frame, pred, map_gt, occ_gt, occ_names, occ_colors)
+        _write_bev_figures(
+            args.output,
+            det_payload=det_payload,
+            map_payload=map_payload,
+            occ_payload=occ_payload,
+            points=points,
+            score_thr=args.score,
+            header_meta=header_meta,
+            write_per_task=args.per_task or args.output.suffix == "",
+        )
     print(args.output)
 
 

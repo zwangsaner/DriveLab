@@ -132,5 +132,9 @@ test_dataloader = val_dataloader
 val_evaluator = [bbox_evaluator, map_evaluator, occ_evaluator]
 test_evaluator = val_evaluator
 
+default_hooks = dict(
+    default_hooks,
+    trackio=dict(default_hooks["trackio"], project="panobench-nuscenes-02m"),
+)
 optim_wrapper = dict(optim_wrapper, accumulative_counts=5)
 work_dir = "./work_dirs/bevformerv2_pillars_r50_panobench_nuscenes_02m_driving"

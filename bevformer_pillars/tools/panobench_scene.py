@@ -81,37 +81,45 @@ def write_scene(output, points, boxes, vectors, labels, valid, bounds, *, palett
     box_color, point_color, map_colors, occ_colors, names = palette
     lower, upper = np.asarray(bounds).reshape(2, 3)
     scene = trimesh.Scene(metadata=dict(frame=sample, ego_to_gltf="(x,y,z) -> (x,z,-y)", unit="m"))
-    xyz = points[:, :3]
-    xyz = xyz[((xyz >= lower) & (xyz < upper)).all(axis=1)]
-    if len(xyz):
-        scene.add_geometry(trimesh.points.PointCloud(_gltf_xyz(xyz), colors=_rgba(point_color)), geom_name="LiDAR")
+    if points is not None and len(points):
+        xyz = points[:, :3]
+        xyz = xyz[((xyz >= lower) & (xyz < upper)).all(axis=1)]
+        if len(xyz):
+            scene.add_geometry(trimesh.points.PointCloud(_gltf_xyz(xyz), colors=_rgba(point_color)), geom_name="LiDAR")
 
-    centres = boxes.gravity_center.numpy()[:, :2]
-    keep = ((centres >= lower[:2]) & (centres < upper[:2])).all(axis=1)
-    corners = boxes.corners.numpy()[keep]
-    _add_lines(scene, "3D detection boxes", list(corners[:, BOX_EDGES].reshape(-1, 2, 3)), box_color)
-    roi = box(lower[0], lower[1], upper[0], upper[1])
-    for index, name in enumerate(MAP_CLASSES):
-        parts = (
-            part
-            for points_xy in vectors.points[vectors.labels == index].numpy()
-            for part in _lines(LineString(points_xy).intersection(roi))
-        )
-        lines = [np.pad(np.asarray(part.coords), ((0, 0), (0, 1))) for part in parts]
-        _add_lines(scene, name, lines, map_colors[index])
+    if boxes is not None and len(boxes):
+        centres = boxes.gravity_center.numpy()[:, :2]
+        keep = ((centres >= lower[:2]) & (centres < upper[:2])).all(axis=1)
+        corners = boxes.corners.numpy()[keep]
+        _add_lines(scene, "3D detection boxes", list(corners[:, BOX_EDGES].reshape(-1, 2, 3)), box_color)
+    if vectors is not None and len(vectors):
+        roi = box(lower[0], lower[1], upper[0], upper[1])
+        for index, name in enumerate(MAP_CLASSES):
+            parts = (
+                part
+                for points_xy in vectors.points[vectors.labels == index].numpy()
+                for part in _lines(LineString(points_xy).intersection(roi))
+            )
+            lines = [np.pad(np.asarray(part.coords), ((0, 0), (0, 1))) for part in parts]
+            _add_lines(scene, name, lines, map_colors[index])
 
-    quads, classes = map(np.concatenate, zip(*voxel_faces(labels, valid, bounds)))
-    for category in np.unique(classes):
-        vertices = _gltf_xyz(quads[classes == category].reshape(-1, 3))
-        offsets = 4 * np.arange(len(vertices) // 4)[:, None, None]
-        faces = (offsets + [[0, 1, 2], [0, 2, 3]]).reshape(-1, 3)
-        material = trimesh.visual.material.PBRMaterial(
-            baseColorFactor=_rgba(occ_colors[category], alpha=155),
-            alphaMode="BLEND",
-            doubleSided=True,
-        )
-        mesh = trimesh.Trimesh(vertices, faces, process=False, visual=trimesh.visual.TextureVisuals(material=material))
-        scene.add_geometry(mesh, geom_name=f"Occupancy · {names[category]}")
+    if labels is not None and valid is not None:
+        surface_faces = list(voxel_faces(labels, valid, bounds))
+        if surface_faces:
+            quads, classes = map(np.concatenate, zip(*surface_faces))
+            for category in np.unique(classes):
+                vertices = _gltf_xyz(quads[classes == category].reshape(-1, 3))
+                offsets = 4 * np.arange(len(vertices) // 4)[:, None, None]
+                faces = (offsets + [[0, 1, 2], [0, 2, 3]]).reshape(-1, 3)
+                material = trimesh.visual.material.PBRMaterial(
+                    baseColorFactor=_rgba(occ_colors[category], alpha=155),
+                    alphaMode="BLEND",
+                    doubleSided=True,
+                )
+                mesh = trimesh.Trimesh(
+                    vertices, faces, process=False, visual=trimesh.visual.TextureVisuals(material=material)
+                )
+                scene.add_geometry(mesh, geom_name=f"Occupancy · {names[category]}")
 
     temporary = output.with_suffix(".tmp.glb")
     temporary.write_bytes(trimesh.exchange.gltf.export_glb(scene, include_normals=False, tree_postprocessor=_unlit))

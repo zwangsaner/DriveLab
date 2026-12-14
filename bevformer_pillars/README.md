@@ -30,7 +30,7 @@
 
 `uv.lock` 将 MMDetection3D 固定到项目 fork 的 `3232ff56` 提交，包含点云读取、多帧对齐、类别采样和图像填充尺寸修复。`uv sync --locked` 从该提交构建并安装依赖。[MMDetection3D 修复提交](https://github.com/zwangsaner/mmdetection3d/commit/3232ff562063e3f4a16d62dc792aa0f4526d7670)
 
-在 Linux x86-64 上准备系统 Python 3.12 及开发头文件、`uv`、C++ 编译器和 CUDA Toolkit 12.8。获取源码后，在仓库根目录执行以下命令。`pyproject.toml` 通过 `package = false` 将 ADTask 设为源码项目，`uv sync --locked` 只同步依赖。首次构建 MMCV 的 CUDA 算子时，默认目标架构为 RTX 4090 对应的 `8.9`。项目组件和迁入的 BEVFusion 组件从仓库源码加载。[BEVFusion 代码来源](NOTICE)
+在 Linux x86-64 上准备系统 Python 3.12 及开发头文件、`uv`、C++ 编译器和 CUDA Toolkit 12.8。获取源码后，在仓库根目录执行以下命令。`pyproject.toml` 通过 `package = false` 将 DriveTaskLab 设为源码项目，`uv sync --locked` 只同步依赖。首次构建 MMCV 的 CUDA 算子时，默认目标架构为 RTX 4090 对应的 `8.9`。项目组件和迁入的 BEVFusion 组件从仓库源码加载。[BEVFusion 代码来源](NOTICE)
 
 ```bash
 export CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}" MAX_JOBS="${MAX_JOBS:-4}"
@@ -187,22 +187,27 @@ uv run --no-sync python -m bevformer_pillars.tools.finetune_panobench \
 
 下列历史实验脚本使用各自保存的配置与类别映射，复现实验时请配套使用原检查点。设置上文的两个数据路径，并将历史检查点放到对应实验配置的 `load_from` 路径。脚本将指标和新检查点写入当前检出的 `work_dirs`。验证脚本默认使用验证循环，传入 `test` 和检查点路径即可运行测试循环。续训脚本默认依次运行到 4000 和 6000 步，也可传入已有 `to<步数>.py` 配置的目标步数。[加权训练](../work_dirs/panobench_metric_finetune_20261202/run_weighted.sh) · [验证与测试](../work_dirs/panobench_metric_finetune_20261202/run_calibrated_validation.sh) · [Lovász 续训](../work_dirs/panobench_occ_lovasz_resume_20261203/run_continue.sh)
 
-### Trackio 曲线与 3D 对照
+### TrackioHook 曲线与三任务可视化
 
-Trackio 从 MMEngine 的 `scalars.json` 读取历史和新增记录。训练曲线显示三个任务各自参与优化的损失之和。验证曲线显示检测 NDS、地图 mAP 和占用 mIoU。学习率、梯度范数、吞吐量和峰值显存用于诊断训练。逐层损失和逐类指标可在 MMEngine 原日志查看。[Trackio 面板](https://huggingface.co/docs/trackio/launch)
+所有训练配置默认启用原生 `TrackioHook`（[实现](engine/trackio_hook.py) · [3D 与相机投影](engine/vis_3d_cam.py) · [BEV 渲染](engine/bev_vis.py)），主进程直接向 `work_dirs/trackio` 写入训练总损失、分任务与辅助损失、核心及逐类别验证指标（`NDS`、`mAP`、TP 误差、三类地图 AP、各语义类占用 IoU），无需额外部署日志跟随进程。每次验证时，`TrackioHook` 直接复用验证前向输出与输入图像/点云，同时生成并记录三类可视化：
 
-将 `run_dir` 和 `timestamp` 设为训练输出目录和运行时间戳。分别运行日志读取器和本地面板。多卡训练的 `--batch-size` 填各卡实际 batch 之和。用 `--iters-per-epoch` 可以把按 epoch 编号的验证点对到对应训练迭代。
+- **六路环视相机 3D 投影对比图**（`visuals/camera_projection`）：将真值与预测的 3D 检测框（高亮车头面与近裁剪）、矢量地图折线及近场 3D 占用外表面体素联合投影到六路环视图像上；
+- **内嵌六路相机视锥纹理的交互式 3D 场景**（`visuals/ground_truth_3d`、`visuals/prediction_3d`，`trackio.Object3D`）：在可旋转 3D 空间内同时展示六路相机视锥纹理画面、相机着色 LiDAR 点云、全域 3D 检测框、车身平面矢量地图折线及原生高度 3D 语义占用网格；
+- **分任务原生范围 2D BEV 诊断图**（`visuals/detection_bev`、`visuals/vector_map_bev`、`visuals/occupancy_bev` 四联诊断图与 `visuals/multitask_bev` 总览），所有文件同步保存至 `$work_dir/trackio_previews/`。可通过 `--cfg-options default_hooks.trackio.enable=False` 关闭，或按需覆盖 `vis_3d`、`vis_camera_proj`、`vis_bev`、`project`、`run_name`、`preview_indices`、`score_thr`。[Trackio 面板](https://huggingface.co/docs/trackio/launch)
+
+启动本地面板，或对历史实验的 `scalars.json` 进行旁路导入与 3D 场景补染：
 
 ```bash
 tracker=bevformer_pillars/tools/track_training.py
-uv run --script "$tracker" metrics "$run_dir/$timestamp/vis_data/scalars.json" \
-  --name "$timestamp" --batch-size 4 --accumulation 5 --follow \
-  --preview-config "$run_dir/bevformer_pillars_r50_panobench_nuscenes_02m_driving.py"
+uv run --no-sync python -m bevformer_pillars.tools.track_training show
 
-uv run --script "$tracker" show
+# 可选：离线导入历史 scalars.json 并从检查点补染分任务 2D BEV 与 3D GLB
+uv run --script "$tracker" metrics "$run_dir/$timestamp/vis_data/scalars.json" \
+  --name "$timestamp" --batch-size 4 --accumulation 5 --detailed --follow \
+  --preview-config "$run_dir/bevformer_pillars_r50_panobench_nuscenes_02m_driving.py"
 ```
 
-提供 `--preview-config` 后，每次验证完成时会从对应的 epoch 检查点在 CPU 上渲染固定验证帧。Trackio 的 Media 页提供可旋转的真值和预测 3D 场景，分别叠加 LiDAR、3D 框、车身平面上的地图折线及原生高度上的 0.2 米语义体素外表面。两份场景共用官方有效掩码。[渲染工具](tools/render_panobench.py) · [Trackio 3D 媒体](https://huggingface.co/docs/trackio/track#logging-3d-objects)
+旁路提供 `--preview-config` 后，会从对应的检查点同时生成分任务 2D BEV 图像与可旋转的真值/预测 3D GLB 场景。[渲染工具](tools/render_panobench.py) · [Trackio 3D 媒体](https://huggingface.co/docs/trackio/track#logging-3d-objects)
 
 ## FlashOCC 语义占用
 

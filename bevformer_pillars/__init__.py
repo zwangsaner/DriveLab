@@ -28,6 +28,7 @@ from .datasets.transforms import (
     ToKeyEgo,
 )
 from .engine import task_runner as _task_runner  # noqa: F401 (register the runner)
+from .engine.trackio_hook import TrackioHook
 from .evaluation.detection_metric import EgoNuScenesMetric
 from .evaluation.map_metric import VectorMapMetric
 from .evaluation.occ_metric import Occ3DMetric
@@ -80,6 +81,7 @@ __all__ = [
     "TemporalBEVFormerPillarFusion",
     "TemporalDet3DDataPreprocessor",
     "TemporalNuScenesDataset",
+    "TrackioHook",
     "TransformerDecoderLayer",
     "SceneSequentialSampler",
     "MapTRv2Head",

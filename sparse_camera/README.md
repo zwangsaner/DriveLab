@@ -27,8 +27,11 @@ python -m sparse_camera.tools.analyze_occ_capacity "$PANOBENCH_OCC_ROOT" \
     --train-prior "$out/occ_train_counts.npy" --workers 8
 
 python -m sparse_camera.tools.train "$cfg"
+python -m sparse_camera.tools.track_training show
 python -m sparse_camera.tools.test "$cfg" "$out/epoch_20.pth"
 ```
+
+训练默认启用 `TrackioHook`（[实现](engine/trackio_hook.py) · [3D 与相机投影](engine/vis_3d_cam.py)），自动记录总损失与分任务损失、核心及分类别验证指标，并在每次验证时将三任务叠加的六路环视相机 3D 投影对比图（`visuals/camera_projection`）、内嵌六路相机视锥纹理画面的可旋转交互式 3D 场景（`visuals/ground_truth_3d`、`visuals/prediction_3d`）以及各任务原生范围的 2D BEV 对比图（`visuals/detection_bev`、`visuals/vector_map_bev`、`visuals/occupancy_bev`、`visuals/multitask_bev`）写入 `work_dirs/trackio` 与 `$out/trackio_previews/`。追加 `--cfg-options default_hooks.trackio.enable=False` 可关闭 Trackio 记录。
 
 训练时追加 `--cfg-options model.sparse_depth_head=None` 可关闭深度监督和点云读取。按需将 `model.bbox_head`、`model.map_head` 或 `model.occ_head` 设为 `None` 关闭对应任务。评估部分任务时，使用该次训练在输出目录保存的配置。仅在图像上做裁剪、翻转和颜色增强，OCC 标签直接从对齐的自车系窗口读取。
 

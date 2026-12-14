@@ -2,7 +2,7 @@
 # requires-python = ">=3.12"
 # dependencies = ["trackio==0.45.1"]
 # ///
-"""Mirror MMEngine's scalar log to a local Trackio run."""
+"""Launch the local Trackio dashboard or mirror MMEngine's scalar log to a Trackio run."""
 
 import argparse
 import fcntl
@@ -10,20 +10,42 @@ import hashlib
 import json
 import math
 import os
+import re
 import signal
 import subprocess
 import sys
 import time
 from pathlib import Path
 
+DEFAULT_PLOT_ORDER = "train/*,val/*,aux/*,val_det/*,val_map/*,val_occ/*,optim/*,perf/*"
+
 VALIDATION_METRICS = {
     "NuScenes metric/pred_instances_3d_NuScenes/NDS": "val/det_NDS",
     "map/mAP": "val/map_mAP",
     "occ/mIoU": "val/occ_mIoU",
 }
+VALIDATION_DETAILED_METRICS = {
+    "NuScenes metric/pred_instances_3d_NuScenes/mAP": "val/det_mAP",
+    "NuScenes metric/pred_instances_3d_NuScenes/mATE": "val_det/mATE",
+    "NuScenes metric/pred_instances_3d_NuScenes/mASE": "val_det/mASE",
+    "NuScenes metric/pred_instances_3d_NuScenes/mAOE": "val_det/mAOE",
+    "NuScenes metric/pred_instances_3d_NuScenes/mAVE": "val_det/mAVE",
+    "NuScenes metric/pred_instances_3d_NuScenes/mAAE": "val_det/mAAE",
+    "map/divider/AP": "val_map/divider_AP",
+    "map/ped_crossing/AP": "val_map/ped_crossing_AP",
+    "map/boundary/AP": "val_map/boundary_AP",
+    "occ/foreground_recall": "val/occ_fg_recall",
+}
 AUXILIARY_TRAINING_METRICS = {
     "loss_lidar_depth": "aux/lidar_depth_loss",
     "occ.loss_coarse_geometry": "aux/occ_coarse_geometry_loss",
+}
+BEV_IMAGE_FILES = {
+    "visuals/camera_projection": "camera_projection.png",
+    "visuals/detection_bev": "detection_bev.png",
+    "visuals/vector_map_bev": "vector_map_bev.png",
+    "visuals/occupancy_bev": "occupancy_bev.png",
+    "visuals/multitask_bev": "multitask_bev.png",
 }
 SCENE_FILES = {
     "visuals/ground_truth_3d": "ground_truth.glb",
@@ -35,10 +57,30 @@ def _finite(value):
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
-def select_metrics(row, batch_size):
+def _slug(name):
+    return re.sub(r"[^a-z0-9]+", "_", name.strip().lower()).strip("_")
+
+
+def select_metrics(row, batch_size, *, detailed=False, occ_class_names=None):
     scalars = {key.removeprefix("train/").removeprefix("val/"): value for key, value in row.items()}
-    if any(key in scalars for key in VALIDATION_METRICS):
-        return {name: scalars[key] for key, name in VALIDATION_METRICS.items() if _finite(scalars.get(key))}, True
+    if any(key in scalars for key in (*VALIDATION_METRICS, *VALIDATION_DETAILED_METRICS)):
+        metrics = {name: scalars[key] for key, name in VALIDATION_METRICS.items() if _finite(scalars.get(key))}
+        if detailed:
+            metrics.update(
+                {name: scalars[key] for key, name in VALIDATION_DETAILED_METRICS.items() if _finite(scalars.get(key))}
+            )
+            for key, value in scalars.items():
+                if key.startswith("occ/IoU/") and _finite(value):
+                    suffix = key.removeprefix("occ/IoU/")
+                    if suffix.isdigit():
+                        idx = int(suffix)
+                        label = (
+                            _slug(occ_class_names[idx])
+                            if occ_class_names and 0 <= idx < len(occ_class_names)
+                            else f"class_{idx}"
+                        )
+                        metrics[f"val_occ/{label}_IoU"] = value
+        return metrics, True
 
     losses = {"det": [], "map": [], "occ": []}
     for key, value in scalars.items():
@@ -51,13 +93,21 @@ def select_metrics(row, batch_size):
         for task, values in losses.items()
         if values and all(map(_finite, values))
     }
-    metrics.update({name: scalars[key] for key, name in AUXILIARY_TRAINING_METRICS.items() if _finite(scalars.get(key))})
+    if detailed and _finite(scalars.get("loss")):
+        metrics["train/total_loss"] = scalars["loss"]
+    metrics.update(
+        {name: scalars[key] for key, name in AUXILIARY_TRAINING_METRICS.items() if _finite(scalars.get(key))}
+    )
     for key in ("lr", "grad_norm"):
         if _finite(scalars.get(key)):
             metrics[f"optim/{key}"] = scalars[key]
     seconds = scalars.get("time")
     if _finite(seconds) and seconds > 0:
         metrics["perf/samples_per_s"] = batch_size / seconds
+        if detailed:
+            metrics["perf/iter_time_s"] = seconds
+    if detailed and _finite(scalars.get("data_time")):
+        metrics["perf/data_time_s"] = scalars["data_time"]
     memory = scalars.get("memory")
     if _finite(memory):
         metrics["perf/gpu_peak_gib"] = memory / 1024
@@ -109,10 +159,17 @@ def _preview(args, index):
 
 
 def _scene_media(trackio, directory, caption, keys):
-    return {
-        key: trackio.Object3D(directory / SCENE_FILES[key], caption=f"{caption} · {Path(SCENE_FILES[key]).stem}")
-        for key in keys
-    }
+    media = {}
+    for key in keys:
+        if key in BEV_IMAGE_FILES:
+            path = directory / BEV_IMAGE_FILES[key]
+            if path.is_file():
+                media[key] = trackio.Image(str(path), caption=f"{caption} · {path.stem}")
+        elif key in SCENE_FILES:
+            path = directory / SCENE_FILES[key]
+            if path.is_file():
+                media[key] = trackio.Object3D(path, caption=f"{caption} · {path.stem}")
+    return media
 
 
 def _start_run(trackio, args, config=None):
@@ -151,9 +208,10 @@ def _mirror(trackio, args):
                 for key in row
                 if "/" in key
             }
+            all_media_keys = (*BEV_IMAGE_FILES, *SCENE_FILES)
             train_step = 0
             for row in _read_rows(args.scalars, args.follow):
-                metrics, validation = select_metrics(row, args.batch_size)
+                metrics, validation = select_metrics(row, args.batch_size, detailed=args.detailed)
                 step = row["step"]
                 validation_index = step
                 if validation:
@@ -166,12 +224,12 @@ def _mirror(trackio, args):
                 if pending:
                     run.log(pending, step=step)
                     logged.update((step, key) for key in pending)
-                scene_keys = [key for key in SCENE_FILES if (step, key) not in logged]
-                if validation and args.preview_config and scene_keys:
+                media_keys = [key for key in all_media_keys if (step, key) not in logged]
+                if validation and args.preview_config and media_keys:
                     caption = f"{args.preview_unit.title()} {validation_index}"
                     try:
                         directory = _preview(args, validation_index)
-                        media = _scene_media(trackio, directory, caption, scene_keys) if directory else {}
+                        media = _scene_media(trackio, directory, caption, media_keys) if directory else {}
                     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
                         print(f"Could not render the {caption} preview: {exc}", file=sys.stderr)
                     else:
@@ -198,6 +256,7 @@ def main():
     mirror.add_argument("--accumulation", type=int, default=1)
     mirror.add_argument("--iters-per-epoch", type=int, help="Align epoch-numbered validation rows to training steps")
     mirror.add_argument("--follow", action="store_true")
+    mirror.add_argument("--detailed", action="store_true", help="Include detailed per-task and per-class metrics")
     mirror.add_argument("--preview-config", type=Path, help="Saved training config beside the checkpoints")
     mirror.add_argument(
         "--preview-unit",
@@ -213,7 +272,7 @@ def main():
     media.add_argument("image", type=Path)
     media.add_argument("--name", required=True)
     media.add_argument("--caption", required=True)
-    scene = commands.add_parser("scene", help="Add reference and prediction GLBs to a named run")
+    scene = commands.add_parser("scene", help="Add reference/prediction GLBs and BEV previews to a named run")
     scene.add_argument("directory", type=Path)
     scene.add_argument("--name", required=True)
     scene.add_argument("--caption", required=True)
@@ -229,7 +288,7 @@ def main():
 
     signal.signal(signal.SIGTERM, _interrupt)
     if args.command == "show":
-        os.environ.setdefault("TRACKIO_PLOT_ORDER", "train/*,val/*,optim/*,perf/*")
+        os.environ.setdefault("TRACKIO_PLOT_ORDER", DEFAULT_PLOT_ORDER)
         trackio.show(
             project=args.project,
             host="127.0.0.1",
@@ -242,7 +301,7 @@ def main():
         run = _start_run(trackio, args)
         try:
             if args.command == "scene":
-                media = _scene_media(trackio, args.directory, args.caption, SCENE_FILES)
+                media = _scene_media(trackio, args.directory, args.caption, (*BEV_IMAGE_FILES, *SCENE_FILES))
             else:
                 media = {"visuals/BEV": trackio.Image(str(args.image), caption=args.caption)}
             run.log(media, step=0)

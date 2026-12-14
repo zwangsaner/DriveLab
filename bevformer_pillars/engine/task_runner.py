@@ -203,7 +203,12 @@ def configure_task_data(cfg):
             cfg.occ_evaluator["target"] = occ_target
             cfg.occ_evaluator["num_classes"] = occ.get("num_classes", 18)
 
-    visualization = (cfg.get("default_hooks") or {}).get("visualization") or {}
+    hooks = cfg.get("default_hooks")
+    if isinstance(hooks, dict):
+        builtin_hooks = {"runtime_info", "timer", "sampler_seed", "logger", "param_scheduler", "checkpoint"}
+        for name in [key for key, value in hooks.items() if value is None and key not in builtin_hooks]:
+            hooks.pop(name)
+    visualization = (hooks or {}).get("visualization") or {}
     draw_gt_boxes = boxes and visualization.get("draw", False) and visualization.get("draw_gt", False)
     for split in ("train", "val", "test"):
         loader = cfg.get(f"{split}_dataloader")

@@ -16,6 +16,11 @@ def _component_name(config):
 def configure_task_data(cfg):
     """Apply head overrides to the pipelines, including configs reloaded from a run."""
     cfg = deepcopy(cfg)
+    hooks = cfg.get("default_hooks")
+    if isinstance(hooks, dict):
+        builtin_hooks = {"runtime_info", "timer", "sampler_seed", "logger", "param_scheduler", "checkpoint"}
+        for name in [key for key, value in hooks.items() if value is None and key not in builtin_hooks]:
+            hooks.pop(name)
     model = cfg.model
     if cfg.get("enable_occ") is False:
         model.occ_head = None
