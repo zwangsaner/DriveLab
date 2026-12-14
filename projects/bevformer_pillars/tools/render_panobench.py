@@ -9,13 +9,12 @@ from mmengine.dataset import pseudo_collate
 from mmengine.registry import DATASETS, METRICS, MODELS, TRANSFORMS, init_default_scope
 from mmengine.runner import load_checkpoint
 
-from projects.bevformer_pillars.datasets.map_data import MAP_CLASSES
-from projects.bevformer_pillars.engine.bev_vis import (
+from drivelab.visualization.bev_vis import (
     DEFAULT_BOX_COLOR as BOX_COLOR,
+)
+from drivelab.visualization.bev_vis import (
     DETECTION_CLASSES,
     MAP_COLORS,
-    PANOBENCH_OCC_COLORS as OCC_COLORS,
-    PANOBENCH_OCC_NAMES as OCC_NAMES,
     POINT_COLOR,
     render_detection_bev,
     render_multitask_bev,
@@ -24,12 +23,19 @@ from projects.bevformer_pillars.engine.bev_vis import (
     resolve_occ_palette,
     top_occupancy,
 )
-from projects.bevformer_pillars.engine.task_runner import configure_task_data
-from projects.bevformer_pillars.engine.vis_3d_cam import (
+from drivelab.visualization.bev_vis import (
+    PANOBENCH_OCC_COLORS as OCC_COLORS,
+)
+from drivelab.visualization.bev_vis import (
+    PANOBENCH_OCC_NAMES as OCC_NAMES,
+)
+from drivelab.visualization.vis_3d_cam import (
     extract_multiview_images,
     render_camera_projections,
     write_multitask_glb,
 )
+from projects.bevformer_pillars.datasets.map_data import MAP_CLASSES
+from projects.bevformer_pillars.engine.task_runner import configure_task_data
 
 __all__ = ["BOX_COLOR", "MAP_COLORS", "OCC_COLORS", "OCC_NAMES", "POINT_COLOR", "main", "top_occupancy"]
 

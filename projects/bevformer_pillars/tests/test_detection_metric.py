@@ -12,9 +12,9 @@ from nuscenes.eval.common.data_classes import EvalBoxes
 from nuscenes.eval.common.loaders import load_prediction
 from nuscenes.eval.detection.data_classes import DetectionBox
 
+from drivelab.evaluation import detection_metric
 from mmdet3d.evaluation.metrics import NuScenesMetric
 from mmdet3d.structures import LiDARInstance3DBoxes
-from projects.bevformer_pillars.evaluation import detection_metric
 from projects.bevformer_pillars.evaluation.detection_metric import EgoNuScenesMetric
 
 

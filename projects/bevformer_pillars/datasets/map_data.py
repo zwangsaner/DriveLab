@@ -13,22 +13,12 @@ from shapely.geometry import LineString, Polygon, box
 from shapely.ops import linemerge, unary_union
 from shapely.strtree import STRtree
 
+from drivelab.geometry.vectors import MAP_CLASSES as MAP_CLASSES
+from drivelab.geometry.vectors import resample_line
 from mmdet3d.datasets.transforms import Pack3DDetInputs
 
 from ..geometry.frames import keyframe_bev2ego
 from ..geometry.grid import cell_indices, metric_axis
-
-MAP_CLASSES = ("divider", "ped_crossing", "boundary")
-
-
-def resample_line(xy, count):
-    """Interpolate along arc length, including both endpoints."""
-    xy = np.asarray(xy, dtype=np.float64)
-    lengths = np.linalg.norm(np.diff(xy, axis=0), axis=1)
-    xy = xy[np.r_[True, lengths > 0]]
-    dist = np.r_[0.0, np.cumsum(lengths[lengths > 0])]
-    steps = np.linspace(0.0, dist[-1], count)
-    return np.stack([np.interp(steps, dist, col) for col in xy.T], axis=1).astype(np.float32)
 
 
 def _affine(geom, matrix):

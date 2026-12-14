@@ -2,38 +2,17 @@
 from io import BytesIO
 
 import numpy as np
-import torch
 from mmcv.transforms import BaseTransform
 from mmengine.fileio import get
 from PIL import Image, ImageEnhance
 
-from ..geometry.frames import keyframe_lidar2ego
+from drivelab.geometry.frames import boxes_to_ego, keyframe_lidar2ego
 
 
 class ToKeyEgo(BaseTransform):
     """Express network inputs in the vehicle frame at the LIDAR_TOP keyframe."""
 
-    @staticmethod
-    def _boxes(boxes, lidar2ego, ego2global):
-        # MMDetection3D stores boxes by bottom centre.
-        values = boxes.tensor.clone()
-        pose = values.new_tensor(lidar2ego)
-        values[:, :3] = boxes.gravity_center @ pose[:3, :3].T + pose[:3, 3]
-        values[:, 2] -= values[:, 5] * 0.5
-        # nuScenes annotations are upright in the global frame. The v2
-        # converter stores Quaternion.yaw_pitch_roll[0] in the tilted LiDAR
-        # frame, equal to global yaw minus the LiDAR's global forward bearing.
-        lidar2global = ego2global @ lidar2ego
-        global_yaw = boxes.yaw + np.arctan2(lidar2global[1, 0], lidar2global[0, 0])
-        global_heading = torch.stack((global_yaw.cos(), global_yaw.sin()), dim=1)
-        heading = global_heading @ values.new_tensor(ego2global[:2, :2])
-        values[:, 6] = torch.atan2(heading[:, 1], heading[:, 0])
-        if boxes.box_dim >= 9:
-            # v2 stores the LiDAR XY projection of a global horizontal
-            # velocity. Recover its two global components before reprojecting.
-            velocity_map = np.linalg.solve(lidar2global[:2, :2], ego2global[:2, :2])
-            values[:, 7:9] = boxes.tensor[:, 7:9] @ values.new_tensor(velocity_map)
-        return boxes.new_box(values)
+    _boxes = staticmethod(boxes_to_ego)
 
     def transform(self, results):
         # The stock multimodal packer only checks nested LiDAR metadata when

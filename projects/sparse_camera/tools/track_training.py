@@ -12,7 +12,7 @@ import signal
 import time
 from pathlib import Path
 
-from projects.sparse_camera.engine.trackio_hook import (
+from drivelab.engine.tracking import (
     DEFAULT_PLOT_ORDER,
     configure_local_trackio,
     select_trackio_metrics,
