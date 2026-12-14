@@ -60,3 +60,6 @@ mmdet3d = ["torch==2.7.1+cu128", "setuptools<81"]
 
 [tool.uv.extra-build-variables]
 mmcv = { MMCV_WITH_OPS = "1", FORCE_CUDA = "1", TORCH_CUDA_ARCH_LIST = "8.9" }
+
+[tool.pytest.ini_options]
+testpaths = ["tests", "projects"]
