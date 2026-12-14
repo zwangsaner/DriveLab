@@ -20,7 +20,7 @@ from bevformer_pillars.models.encoders.temporal_attention import (
 )
 from bevformer_pillars.models.pretrained import read_branch_weights
 from bevformer_pillars.tests.helpers import (
-    BASE_CONFIG,
+    CONFIG_DIR,
     build_small_model,
     image_meta,
 )
@@ -28,9 +28,7 @@ from bevformer_pillars.tests.helpers import (
 
 @pytest.fixture
 def temporal_cfg():
-    cfg = Config.fromfile(
-        BASE_CONFIG.with_name("bevformer_pillars_r50_nuscenes_temporal.py")
-    )
+    cfg = Config.fromfile(CONFIG_DIR / "bevformer_pillars_r50_nuscenes_temporal.py")
     cfg.model.occ_head.roi_xy = None
     return cfg
 
@@ -403,7 +401,7 @@ def test_temporal_joint_loss_detaches_history_and_trains_current(temporal_cfg):
         samples.append(sample)
     previous = torch.randn(1, 2, 3, 64, 96, requires_grad=True)
     images = torch.randn(2, 2, 3, 64, 96, requires_grad=True)
-    stem_norm = model.img_backbone.base_layer[1]
+    stem_norm = model.img_backbone.bn1
     before = int(stem_norm.num_batches_tracked)
     losses = model(
         dict(

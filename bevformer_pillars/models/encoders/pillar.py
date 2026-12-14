@@ -3,13 +3,17 @@ import numpy as np
 import torch
 from mmengine.registry import MODELS
 from torch import nn
+from torch.nn import functional as F
+
+from mmdet3d.models.voxel_encoders import PillarFeatureNet
 
 from ...geometry.grid import cell_indices, metric_axis
+from .bev import BEVResidualBlock
 
 
 @MODELS.register_module()
 class PointToPillars(nn.Module):
-    """Pack raw point features by XY column for MMDetection3D's PFN."""
+    """Pack raw point features by XY column for pillar feature encoding."""
 
     def __init__(
         self,
@@ -82,7 +86,7 @@ class PointToPillars(nn.Module):
         )
         features[keep] = points[order[source]]
 
-        # The second coordinate is a constant required by PFN and scatter.
+        # The pillar encoder and scatter use a constant z index.
         coors = torch.stack(
             (
                 torch.full_like(cells, batch_index),
@@ -109,6 +113,57 @@ class PointToPillars(nn.Module):
         if len(samples) == 1:
             return samples[0]
         return tuple(torch.cat(parts) for parts in zip(*samples))
+
+
+@MODELS.register_module()
+class MaskedPillarFeatureNet(PillarFeatureNet):
+    """Normalize and pool valid points using the CenterPoint PFN parameters."""
+
+    def forward(self, features, num_points, coors, *args, **kwargs):
+        lengths = num_points.long().clamp(0, features.shape[1])
+        slots = torch.arange(features.shape[1], device=features.device)
+        pillar, slot = (slots < lengths[:, None]).nonzero(as_tuple=True)
+        points = features[pillar, slot]
+        xyz = points[:, :3]
+        decorations = []
+        # The packed points are in pillar order with exactly `lengths` points per pillar.
+        if self._with_cluster_center:
+            mean = torch.segment_reduce(xyz, "mean", lengths=lengths, initial=0, unsafe=True)
+            decorations.append(xyz - mean[pillar])
+        if self._with_voxel_center:
+            size = xyz.new_tensor((self.vx, self.vy, self.vz))
+            origin = xyz.new_tensor((self.x_offset, self.y_offset, self.z_offset))
+            center = coors[:, (3, 2, 1)].to(xyz) * size + origin
+            offset = xyz - center[pillar]
+            decorations.append(offset)
+            if self.legacy:
+                xyz = offset
+                points = torch.cat((xyz, points[:, 3:]), dim=1)
+        if self._with_distance:
+            decorations.append(xyz.norm(dim=1, keepdim=True))
+        points = torch.cat((points, *decorations), dim=1)
+
+        for layer in self.pfn_layers:
+            encoded = layer.linear(points)
+            norm = layer.norm
+            if isinstance(norm, nn.BatchNorm1d) and norm.training and len(encoded) < 2:
+                # Local BN needs two points to estimate variance. SyncBN collects across ranks.
+                encoded = F.batch_norm(
+                    encoded, norm.running_mean, norm.running_var, norm.weight, norm.bias, eps=norm.eps
+                )
+            else:
+                encoded = norm(encoded.unsqueeze(-1)).squeeze(-1)
+            encoded = encoded.relu()
+            reduction = "max" if layer.mode == "max" else "mean"
+            pooled = torch.segment_reduce(encoded, reduction, lengths=lengths, initial=0, unsafe=True)
+            if layer.last_vfe:
+                return pooled
+            points = torch.cat((encoded, pooled[pillar]), dim=1)
+
+
+@MODELS.register_module()
+class PillarBEVEncoder(BEVResidualBlock):
+    """Keep the LiDAR-only encoder name used by earlier configurations."""
 
 
 class _KeyframePointGrid(nn.Module):

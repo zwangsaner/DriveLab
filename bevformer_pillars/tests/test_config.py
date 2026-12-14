@@ -5,6 +5,7 @@ import pytest
 from mmcv.cnn.bricks.wrappers import ConvTranspose2d
 from mmcv.transforms import BaseTransform
 from mmdet.models import DetrTransformerDecoderLayer
+from mmdet.models.backbones import ResNet
 from mmdet.models.losses import FocalLoss, GaussianFocalLoss, L1Loss
 from mmdet.models.task_modules import PseudoSampler
 from mmdet.models.task_modules.assigners import FocalLossCost
@@ -13,19 +14,21 @@ from mmengine.model import BaseModule
 from mmengine.registry import DATASETS, METRICS, MODELS, TASK_UTILS, TRANSFORMS, DefaultScope
 
 from mmdet3d import registry as mmdet3d_registry
-from mmdet3d.datasets import NuScenesDataset
+from mmdet3d.datasets import CBGSDataset, NuScenesDataset
 from mmdet3d.datasets.transforms import LoadPointsFromFile, Pack3DDetInputs
+from mmdet3d.models.backbones import SECOND
+from mmdet3d.models.necks import SECONDFPN
+from mmdet3d.models.voxel_encoders import HardVFE
 
 from bevformer_pillars import PointToPillars, SingleFrameBEVFormer
 from bevformer_pillars.datasets.occ_data import LoadOcc3D
 from bevformer_pillars.datasets.transforms import BEVFusionGlobalRotScaleTrans
 from bevformer_pillars.engine.task_runner import configure_task_data
 from bevformer_pillars.evaluation.occ_metric import Occ3DMetric
-from bevformer_pillars.models.encoders.dla import DLA34
 from bevformer_pillars.models.encoders.image_fpn import GeneralizedLSSFPN
-from bevformer_pillars.models.fusion import ConvFuser
+from bevformer_pillars.models.fusion import ConvFuser, SqueezeExcitation
 from bevformer_pillars.models.heads.transfusion_boxes import HungarianAssigner3D
-from bevformer_pillars.tests.helpers import BASE_CONFIG, SINGLE_SCALE_CONFIG, build_small_model
+from bevformer_pillars.tests.helpers import CONFIG_DIR, SINGLE_SCALE_CONFIG, build_small_model
 
 
 def test_project_components_are_registered_in_mmengine():
@@ -40,11 +43,10 @@ def test_project_components_are_registered_in_mmengine():
 
 def test_python_config_inheritance_and_dump(tmp_path, monkeypatch):
     monkeypatch.setenv("NUSCENES_ROOT", str(tmp_path))
-    base = Config.fromfile(BASE_CONFIG)
-    pretrained = Config.fromfile(BASE_CONFIG)
+    base = Config.fromfile(SINGLE_SCALE_CONFIG)
+    pretrained = Config.fromfile(SINGLE_SCALE_CONFIG)
     pretrained.merge_from_dict(dict(pretrained="imagenet"))
     pretrained = configure_task_data(pretrained)
-    detectors = Config.fromfile(SINGLE_SCALE_CONFIG)
     assert base.model.view_transform.type is SingleFrameBEVFormer
     assert base.model.pillar_layer.type is PointToPillars
     assert base.model.bbox_head.train_cfg.assigner.type is HungarianAssigner3D
@@ -52,38 +54,39 @@ def test_python_config_inheritance_and_dump(tmp_path, monkeypatch):
     assert base.model.bbox_head.loss_cls._scope_ == "mmdet"
     augmentation = next(step for step in base.train_pipeline if step.type is BEVFusionGlobalRotScaleTrans)
     assert augmentation._scope_ == "mmengine"
-    assert detectors.model.data_preprocessor.voxel is False
+    assert base.model.data_preprocessor.voxel is False
     assert pretrained.model.view_transform.type is SingleFrameBEVFormer
     assert pretrained.val_dataloader.dataset.data_root == str(tmp_path)
     init_cfg = base.model.img_backbone.init_cfg
-    assert init_cfg.checkpoint.endswith("/dla34-ba72cf86.pth")
-    assert base.model.img_backbone.type is DLA34
-    assert base.model.pts_neck.upsample_cfg.type is ConvTranspose2d
+    assert init_cfg.checkpoint == "torchvision://resnet50"
+    assert base.model.img_backbone.type is ResNet
+    assert base.model.lidar_neck.upsample_cfg.type is ConvTranspose2d
     assert pretrained.model.img_backbone.init_cfg.checkpoint == init_cfg.checkpoint
-    assert base.model.lidar_pretrained.checkpoint is None
+    assert base.model.occ_head is not None
     lidar_checkpoint = pretrained.model.lidar_pretrained.checkpoint
     assert lidar_checkpoint.endswith("191a3822.pth")
-    assert detectors.model.lidar_pretrained.checkpoint == lidar_checkpoint
-    assert detectors.model.camera_pretrained.checkpoint.endswith(
-        "bevformer_tiny_epoch_24.pth"
-    )
-    assert detectors.model.img_backbone.init_cfg.checkpoint == init_cfg.checkpoint
+    assert base.model.lidar_pretrained.checkpoint == lidar_checkpoint
+    assert base.model.camera_pretrained.checkpoint.endswith("bevformer_tiny_epoch_24.pth")
     assert pretrained.model.camera_pretrained.checkpoint == init_cfg.checkpoint
     pretrained.merge_from_dict({"model.camera_pretrained.checkpoint": None})
 
     saved = tmp_path / "saved.py"
     pretrained.dump(saved)
     restored = Config.fromfile(saved)
-    for config in (base, pretrained, detectors, restored):
+    for config in (base, pretrained, restored):
         assert config.default_scope == "mmengine"
         assert config.bev_resolution == 0.6
-        assert config.model.img_backbone.type in (DLA34, f"{DLA34.__module__}.{DLA34.__name__}")
-        assert config.model.img_neck.in_channels == [128, 256, 512]
+        assert config.model.img_backbone.type in (ResNet, "mmdet.models.backbones.ResNet")
+        assert config.model.img_backbone._scope_ == "mmdet"
+        assert config.model.img_backbone.depth == 50
+        assert config.model.img_backbone.out_indices == (1, 2, 3)
+        assert config.model.img_neck.in_channels == [512, 1024, 2048]
         assert config.model.img_neck.out_channels == 256
         assert config.model.img_neck._scope_ == "mmengine"
         assert config.model.fusion_layer._scope_ == "mmengine"
         assert config.model.view_transform.embed_dims == 256
-        assert config.model.fusion_layer.in_channels == [256, 256]
+        assert config.model.fusion_layer.in_channels == [256, 384]
+        assert config.model.fusion_layer.out_channels == config.model.bbox_head.in_channels
         assert config.model.view_transform.bev_shape == [184, 100]
         assert config.model.pillar_layer.pillar_size == [0.30, 0.30]
         assert config.model.pts_middle_encoder.output_shape == [200, 368]
@@ -106,7 +109,7 @@ def test_python_config_inheritance_and_dump(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("config_kind", ["source", "snapshot"])
 def test_builds_components_with_their_configured_scopes(config_kind, tmp_path):
-    cfg = Config.fromfile(BASE_CONFIG)
+    cfg = Config.fromfile(SINGLE_SCALE_CONFIG)
     augmentation_index = next(
         i for i, step in enumerate(cfg.train_pipeline) if step.type is BEVFusionGlobalRotScaleTrans
     )
@@ -122,12 +125,18 @@ def test_builds_components_with_their_configured_scopes(config_kind, tmp_path):
         augment = TRANSFORMS.build(cfg.train_pipeline[augmentation_index])
 
     assert isinstance(model.pillar_layer, PointToPillars)
-    assert isinstance(model.img_backbone, DLA34)
+    assert isinstance(model.img_backbone, ResNet)
+    assert model.img_backbone.frozen_stages == -1 and not model.img_backbone.norm_eval
     assert isinstance(model.img_neck, GeneralizedLSSFPN)
     assert isinstance(model.fusion_layer, ConvFuser)
     assert isinstance(model.view_transform, BaseModule)
     assert isinstance(model.perspective_head, BaseModule)
-    assert type(model.pts_voxel_encoder).__name__ == "PillarFeatureNet"
+    assert isinstance(model.pts_voxel_encoder, HardVFE)
+    assert [tuple(layer.linear.weight.shape) for layer in model.pts_voxel_encoder.vfe_layers] == [(64, 11), (64, 128)]
+    assert isinstance(model.lidar_backbone, SECOND)
+    assert isinstance(model.lidar_neck, SECONDFPN)
+    assert isinstance(model.fusion_layer[-2], SqueezeExcitation)
+    assert model.fusion_layer[-1] is model.fusion_layer.residual
     detection_head = model.bbox_head
     assert type(detection_head.bbox_sampler) is PseudoSampler
     assert type(detection_head.loss_cls) is FocalLoss
@@ -180,7 +189,7 @@ def test_config_selects_only_enabled_targets_and_metrics(boxes, vectors, occ, tm
 
 
 def test_evaluation_annotations_can_be_enabled():
-    cfg = Config.fromfile(BASE_CONFIG)
+    cfg = Config.fromfile(SINGLE_SCALE_CONFIG)
     cfg.val_dataloader.dataset.pop("load_eval_anns", None)
     cfg.test_dataloader.dataset.pop("load_eval_anns", None)
     assert configure_task_data(cfg).val_dataloader.dataset.load_eval_anns is False
@@ -242,7 +251,7 @@ def test_occupancy_roi_config_drives_training_and_evaluation(roi_xy, resolution,
     ],
 )
 def test_single_task_config(filename, head, transform, metric):
-    cfg = Config.fromfile(BASE_CONFIG.with_name(filename))
+    cfg = Config.fromfile(CONFIG_DIR / filename)
     active = configure_task_data(cfg)
     declared = cfg.to_dict()
     effective = active.to_dict()
@@ -258,8 +267,57 @@ def test_single_task_config(filename, head, transform, metric):
         assert [item.type.__name__ for item in evaluator] == [metric]
 
 
+@pytest.mark.parametrize(
+    "filename,heads",
+    [
+        ("head_flashocc.py", {"occ_head"}),
+        ("bevformer_pillars_r50_nuscenes_occ_detect.py", {"occ_head", "bbox_head"}),
+        (SINGLE_SCALE_CONFIG.name, {"occ_head", "bbox_head", "map_head"}),
+    ],
+)
+def test_occupancy_configs_use_shared_bev_fusion(filename, heads):
+    cfg = configure_task_data(Config.fromfile(CONFIG_DIR / filename))
+    model = cfg.model
+    assert (cfg.train_dataloader.dataset.type is CBGSDataset) == ("bbox_head" in heads)
+    targets = dict(bbox_head="LoadAnnotations3D", map_head="LoadNuScenesMapVectors", occ_head="LoadOcc3D")
+    metrics = dict(bbox_head="EgoNuScenesMetric", map_head="VectorMapMetric", occ_head="Occ3DMetric")
+    assert {name for name in targets if model.get(name) is not None} == heads
+    full_model = Config.fromfile(SINGLE_SCALE_CONFIG).to_dict()["model"]
+    for name in targets.keys() - heads:
+        full_model.pop(name)
+    assert cfg.to_dict()["model"] == full_model
+    assert {step.type.__name__ for step in cfg.train_pipeline} & set(targets.values()) == {
+        targets[name] for name in heads
+    }
+    for evaluator in (cfg.val_evaluator, cfg.test_evaluator):
+        assert {item.type.__name__ for item in evaluator} == {metrics[name] for name in heads}
+
+
+@pytest.mark.parametrize(
+    "path",
+    sorted([*CONFIG_DIR.glob("bevformer_pillars_*.py"), *CONFIG_DIR.glob("head_*.py")]),
+    ids=lambda path: path.stem,
+)
+def test_training_configs_share_single_scale_fusion(path):
+    model = configure_task_data(Config.fromfile(path)).model
+    assert model.img_backbone.type is ResNet and model.img_backbone.depth == 50
+    assert model.pts_voxel_encoder.type is HardVFE
+    assert model.lidar_backbone.type is SECOND
+    assert model.lidar_neck.type is SECONDFPN
+    assert {"pts_backbone", "pts_neck"}.isdisjoint(model)
+    assert model.fusion_layer.type is ConvFuser and model.fusion_layer.with_se
+    assert model.fusion_layer.in_channels == [256, 384]
+    assert model.fusion_layer.out_channels == 256
+    assert model.fusion_layer.residual_channels == 64
+    for name in ("bbox_head", "map_head", "occ_head"):
+        if model.get(name) is not None:
+            assert model[name].in_channels == model.fusion_layer.out_channels
+
+
 def test_enable_occ_uses_overridden_head_template():
-    cfg = Config.fromfile(BASE_CONFIG)
+    cfg = Config.fromfile(SINGLE_SCALE_CONFIG)
+    cfg.enable_occ = False
+    cfg = configure_task_data(cfg)
     cfg.merge_from_dict(
         {
             "enable_occ": True,
@@ -269,8 +327,8 @@ def test_enable_occ_uses_overridden_head_template():
     )
 
     active = configure_task_data(cfg)
-    assert cfg.model.occ_head is None
-    assert active.model.occ_head.in_channels == 512
+    assert cfg.model.get("occ_head") is None
+    assert active.model.occ_head.in_channels == 256
     assert active.model.occ_head.roi_xy == (-6, -6, 6, 6)
     assert active.model.occ_head.output_resolution == 0.2
     target = TRANSFORMS.build(active.val_evaluator[-1].target)
@@ -278,7 +336,7 @@ def test_enable_occ_uses_overridden_head_template():
 
 
 def test_inconsistent_grid_declarations_report_expected_values():
-    cfg = Config.fromfile(BASE_CONFIG)
+    cfg = Config.fromfile(SINGLE_SCALE_CONFIG)
     cfg.bev_resolution = 0.5
     # Source edits also update the input tuple during loading.
     cfg.resolved_bev_grid_inputs = (tuple(cfg.point_cloud_range), cfg.bev_resolution, tuple(cfg.pillar_size))

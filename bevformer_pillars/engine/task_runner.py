@@ -167,7 +167,6 @@ def _resolve_eval_targets(pipeline, occ_target):
             )
     return occ_target
 
-
 def configure_task_data(cfg):
     """Resolve shared geometry, supervision and evaluators for the final config."""
     cfg = deepcopy(cfg)

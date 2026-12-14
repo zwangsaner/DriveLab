@@ -8,7 +8,6 @@ from mmengine.registry import MODELS
 from mmdet3d.structures import LiDARInstance3DBoxes
 
 CONFIG_DIR = Path(__file__).resolve().parents[1] / "configs"
-BASE_CONFIG = CONFIG_DIR / "bevformer_pillars_r50_nuscenes.py"
 SINGLE_SCALE_CONFIG = CONFIG_DIR / "bevformer_pillars_r50_nuscenes_single_scale.py"
 
 ROI = [-30.0, -30.0, -5.0, 30.0, 80.0, 3.0]

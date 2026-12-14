@@ -20,7 +20,7 @@ from mmdet3d.structures import Det3DDataSample, LiDARInstance3DBoxes, LiDARPoint
 @pytest.fixture
 def panobench_config(tmp_path, monkeypatch):
     monkeypatch.setenv("PANOBENCH_OCC_ROOT", str(tmp_path))
-    return Config.fromfile(CONFIG_DIR / "bevformer_pillars_r50_panobench_nuscenes_02m.py")
+    return Config.fromfile(CONFIG_DIR / "bevformer_pillars_r50_panobench_nuscenes_02m_driving.py")
 
 
 def test_panobench_joint_config(panobench_config, tmp_path):
@@ -43,11 +43,11 @@ def test_panobench_joint_config(panobench_config, tmp_path):
     assert loader.axes[0][[0, -1]].tolist() == pytest.approx([-10.1, 29.9])
     assert loader.axes[1][[0, -1]].tolist() == pytest.approx([-10.1, 10.1])
     assert loader.axes[2][[0, -1]].tolist() == pytest.approx([-1.9, 4.3])
-    assert head.num_classes == 17
+    assert head.num_classes == len(cfg.occ_class_groups) == 9
     conv_shapes = []
     head.final_conv.register_forward_hook(lambda _, args, out: conv_shapes.append(out.shape))
     with torch.inference_mode():
-        assert head(torch.zeros(1, 256, *head.bev_shape)).shape == (1, 201, 102, 32, 17)
+        assert head(torch.zeros(1, 256, *head.bev_shape)).shape == (1, 201, 102, 32, 9)
     assert conv_shapes == [(1, 64, 34, 67)]
 
     snapshot = tmp_path / "train_config.py"
@@ -60,6 +60,7 @@ def test_panobench_joint_config(panobench_config, tmp_path):
     for metrics in (restored.val_evaluator, restored.test_evaluator):
         assert len(metrics) == 3
         assert metrics[-1].target == restored.occ_target
+        assert metrics[-1].num_classes == head.num_classes
         assert metrics[-1].free_class == 0
 
     restored.model.occ_head = None
@@ -68,11 +69,9 @@ def test_panobench_joint_config(panobench_config, tmp_path):
     assert len(cfg.val_evaluator) == len(cfg.test_evaluator) == 2
 
 
-def test_driving_occ_groups_match_training_targets_and_metrics(tmp_path, monkeypatch):
-    monkeypatch.setenv("PANOBENCH_OCC_ROOT", str(tmp_path))
-    cfg = Config.fromfile(CONFIG_DIR / "bevformer_pillars_r50_panobench_nuscenes_02m_driving.py")
+def test_driving_occ_groups_match_training_targets_and_metrics(panobench_config, tmp_path):
     snapshot = tmp_path / "driving_config.py"
-    cfg.dump(snapshot)
+    panobench_config.dump(snapshot)
     cfg = configure_task_data(Config.fromfile(snapshot))
 
     target, = (
@@ -105,14 +104,10 @@ def test_driving_occ_groups_match_training_targets_and_metrics(tmp_path, monkeyp
     evaluator.process(None, [dict(sample, pred_occ_semantics=gt.masked_fill(gt == 255, 0))])
     assert evaluator.compute_metrics(evaluator.results)["mIoU"] == 1
 
-    head = MODELS.build(cfg.model.occ_head).eval()
-    with torch.inference_mode():
-        assert head(torch.zeros(1, 256, *head.bev_shape)).shape == (1, 201, 102, 32, 9)
-
 
 @pytest.mark.parametrize("split", ("val", "test"))
-def test_preloaded_evaluation_targets_use_driving_classes_and_reach_metric(split, tmp_path):
-    cfg = Config.fromfile(CONFIG_DIR / "bevformer_pillars_r50_panobench_nuscenes_02m_driving.py")
+def test_preloaded_evaluation_targets_use_driving_classes_and_reach_metric(split, panobench_config, tmp_path):
+    cfg = panobench_config
     dataset = cfg[f"{split}_dataloader"].dataset
     old_target = cfg.occ_target.copy()
     old_target.pop("class_groups")
@@ -183,10 +178,13 @@ def test_joint_prediction_shares_one_fused_bev(panobench_config, height_prior_we
     inputs = dict(imgs=torch.randn(1, 2, 3, 64, 96), points=points)
     seen = {}
     calls = []
-    for module in (model.img_backbone, model.view_transform, model.pillar_layer, model.fusion_layer):
+    for module in (
+        model.img_backbone, model.view_transform, model.pillar_layer, model.lidar_backbone, model.lidar_neck,
+        model.fusion_layer.residual, model.fusion_layer,
+    ):
         module.register_forward_hook(lambda module, *_: calls.append(module))
     model.perspective_head.register_forward_pre_hook(lambda _, args: seen.update(perspective_shape=args[0].shape))
-    model.pts_neck.register_forward_hook(lambda _, args, output: seen.update(shared=output[0]))
+    model.fusion_layer.residual.register_forward_hook(lambda _, args, output: seen.update(shared=output))
     model.bbox_head.register_forward_pre_hook(lambda _, args: seen.update(bbox=args[0][0]))
     model.map_head.register_forward_pre_hook(lambda _, args: seen.update(map=args[0]))
     model.occ_head.register_forward_pre_hook(lambda _, args: seen.update(occ=args[0]))
@@ -195,7 +193,10 @@ def test_joint_prediction_shares_one_fused_bev(panobench_config, height_prior_we
     camera_and_pillars = [model.view_transform, model.pillar_layer]
     if height_prior_weight or max_offset:
         camera_and_pillars.reverse()
-    assert calls == [model.img_backbone, *camera_and_pillars, model.fusion_layer]
+    assert calls == [
+        model.img_backbone, *camera_and_pillars, model.lidar_backbone, model.lidar_neck,
+        model.fusion_layer.residual, model.fusion_layer,
+    ]
     assert seen["shared"].shape == (1, 256, 12, 8)
     assert seen["perspective_shape"] == (1, 2, 256, 8, 12)
     assert all(seen[name] is seen["shared"] for name in ("bbox", "map", "occ"))
@@ -217,14 +218,14 @@ def test_head_warmup_only_updates_occupancy(panobench_config, tmp_path):
     model = build_small_model(cfg, 12, 8).train()
     assert model.occ_head.training
     assert not any(module.training for module in (
-        model.img_backbone, model.pts_backbone, model.map_head,
+        model.img_backbone, model.lidar_backbone, model.lidar_neck, model.fusion_layer, model.map_head,
     ))
     assert all(p.requires_grad == name.startswith("occ_head.") for name, p in model.named_parameters())
     model.eval().train()
-    assert model.occ_head.training and not model.pts_backbone.training
+    assert model.occ_head.training and not model.lidar_backbone.training
 
     shared = []
-    model.pts_neck.register_forward_hook(lambda _, args, result: shared.append(result[0]))
+    model.fusion_layer.register_forward_hook(lambda _, args, result: shared.append(result))
     target = torch.zeros((*model.occ_head.full_occ_shape, model.occ_head.num_z), dtype=torch.uint8)
     projection = np.array([[4, 0, 0, 24], [0, 4, 0, 16], [0, 0, 0, 1]])
     sample = BaseDataElement(metainfo=image_meta([projection, projection], 64, 96), gt_occ_semantics=target)
@@ -350,15 +351,16 @@ def test_panobench_packed_mask_semantics_and_metric(panobench_config, tmp_path):
     augmentation[0, 3] = 0.2
     sample = dict(token="frame", bev2ego=np.eye(4), lidar_aug_matrix=augmentation)
     expected = torch.full((3, 2, 32), 255, dtype=torch.uint8)
-    expected[1, 0, 0], expected[1, 0, 31], expected[2, 1, 4] = 4, 16, 0
+    # Source IDs 4 and 16 map to motor_vehicle and static_obstacle.
+    expected[1, 0, 0], expected[1, 0, 31], expected[2, 1, 4] = 1, 8, 0
     torch.testing.assert_close(loader.annotations(sample), expected)
 
     metric = METRICS.build(dict(cfg.occ_evaluator, report_foreground_recall=True))
     pred = torch.zeros_like(expected)
-    pred[1, 0, 0] = 4
+    pred[1, 0, 0] = 1
     metric.process(None, [dict(sample, pred_occ_semantics=pred, occ_grid_range=loader.output_grid_range)])
     scores = metric.compute_metrics(metric.results)
     assert scores["mIoU"] == pytest.approx(0.5)
     assert scores["foreground_recall"] == pytest.approx(0.5)
-    assert scores["IoU/4"] == 1 and scores["IoU/16"] == 0
+    assert scores["IoU/1"] == 1 and scores["IoU/8"] == 0
     assert scores["IoU/0"] == pytest.approx(0.5)

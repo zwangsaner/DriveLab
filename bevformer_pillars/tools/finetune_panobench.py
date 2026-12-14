@@ -7,7 +7,7 @@ from mmengine.config import Config
 
 from bevformer_pillars.engine.task_runner import BEVTaskRunner
 
-SHARED_MODULES = ("fusion_layer", "pts_backbone", "pts_neck")
+BEV_MODULES = ("fusion_layer", "pts_backbone", "pts_neck", "pillar_bev_encoder", "lidar_backbone", "lidar_neck")
 TASK_HEADS = ("bbox_head", "map_head", "occ_head")
 
 
@@ -31,11 +31,14 @@ def configure_finetuning(
 
     detection_modules = ("perspective_head",) if cfg.model.get("perspective_head") is not None else ()
     depth_modules = ("img_neck", "sparse_depth_head") if cfg.model.get("sparse_depth_head") is not None else ()
+    bev_modules = tuple(name for name in BEV_MODULES if cfg.model.get(name) is not None)
+    if cfg.model.get("lidar_backbone") is not None:
+        bev_modules += ("pillar_downsample",)
     cfg.model.trainable_modules = (
         ("occ_head",)
         if warmup
         else (
-            *SHARED_MODULES,
+            *bev_modules,
             *TASK_HEADS,
             *detection_modules,
             *depth_modules,
@@ -62,7 +65,7 @@ def configure_finetuning(
     cfg.optim_wrapper.optimizer.lr = 5e-5 if warmup else 2e-5
     cfg.optim_wrapper.pop("paramwise_cfg", None)
     if not warmup:
-        cfg.optim_wrapper.paramwise_cfg = dict(custom_keys={name: dict(lr_mult=0.3) for name in SHARED_MODULES})
+        cfg.optim_wrapper.paramwise_cfg = dict(custom_keys={name: dict(lr_mult=0.3) for name in bev_modules})
 
     cfg.param_scheduler = None
     cfg.train_cfg = dict(type="IterBasedTrainLoop", max_iters=max_iters, val_interval=max_iters)

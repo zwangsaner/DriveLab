@@ -144,11 +144,13 @@ def main():
             predictor_rms=source.model.occ_head.get("predictor_rms"),
             seed=args.seed,
         )
-        cfg.model.trainable_modules = ("view_transform", "fusion_layer", "pts_backbone", *TASK_HEADS)
+        lidar_modules = ("lidar_backbone", "lidar_neck", "pillar_downsample")
+        if cfg.model.get("lidar_backbone") is None:
+            lidar_modules = ("pts_backbone",)
+        bev_modules = ("view_transform", "fusion_layer", *lidar_modules)
+        cfg.model.trainable_modules = (*bev_modules, *TASK_HEADS)
         cfg.optim_wrapper.paramwise_cfg = dict(
-            custom_keys={
-                name: dict(lr_mult=0.25) for name in ("view_transform", "fusion_layer", "pts_backbone", "occ_head")
-            }
+            custom_keys={name: dict(lr_mult=0.25) for name in (*bev_modules, "occ_head")}
         )
         for metric in cfg.val_evaluator:
             if _kind(metric) == "EgoNuScenesMetric":

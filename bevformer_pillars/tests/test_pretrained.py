@@ -37,16 +37,13 @@ def test_independent_pretrained_branches(cfg, tmp_path, camera, lidar):
     if camera:
         cam_state = {"module.fusion_layer.0.weight": torch.zeros_like(shared)}
         for name in cam_targets:
-            weights = marked_weights(getattr(model, name), f"module.{name}.", 7)
-            if name == "img_backbone":
-                weights = {key.replace(".norm", ".bn"): value for key, value in weights.items()}
-            cam_state.update(weights)
+            cam_state.update(marked_weights(getattr(model, name), f"module.{name}.", 7))
         torch.save(dict(state_dict=cam_state), cam_path)
-    stem = model.img_backbone.base_layer[0]
+    stem = model.img_backbone.conv1
     if lidar:
         pts_state = marked_weights(model.pts_voxel_encoder, "voxel_encoder.", 9)
         pts_state.update(marked_weights(model.pillar_downsample, "downsample.", 9))
-        pts_state["img_backbone.base_layer.0.weight"] = torch.zeros_like(stem.weight)
+        pts_state["img_backbone.conv1.weight"] = torch.zeros_like(stem.weight)
         torch.save(pts_state, lidar_path)
 
     model.init_weights()
@@ -78,7 +75,7 @@ def test_invalid_branch_checkpoint_can_be_corrected(cfg, tmp_path):
     before = model.view_transform.query.weight.detach().clone()
     torch.save(marked_weights(model.view_transform, "", 3), cam_path)
     pts = marked_weights(model.pts_voxel_encoder, "pts_voxel_encoder.", 5)
-    key = "pts_voxel_encoder.pfn_layers.0.linear.weight"
+    key = "pts_voxel_encoder.vfe_layers.0.linear.weight"
     good = pts.pop(key)
     torch.save(pts, pts_path)
     with pytest.raises(KeyError, match=key):
@@ -93,7 +90,7 @@ def test_invalid_branch_checkpoint_can_be_corrected(cfg, tmp_path):
     torch.save(pts, pts_path)
     model.init_weights()
     assert model.view_transform.query.weight.eq(3).all()
-    assert model.pts_voxel_encoder.pfn_layers[0].linear.weight.eq(5).all()
+    assert model.pts_voxel_encoder.vfe_layers[0].linear.weight.eq(5).all()
 
     config.model.lidar_pretrained.prefixes = dict(fusion_layer="fusion_layer")
     with pytest.raises(ValueError, match="fusion_layer"):
@@ -103,18 +100,18 @@ def test_invalid_branch_checkpoint_can_be_corrected(cfg, tmp_path):
 def test_matching_bevformer_and_pointpillars(cfg, tmp_path, monkeypatch):
     config = deepcopy(cfg)
     cam_path, pts_path = tmp_path / "bevformer.pth", tmp_path / "pillar.pth"
-    config.model.camera_pretrained.checkpoint = str(cam_path)
+    config.merge_from_dict({"model.camera_pretrained.checkpoint": str(cam_path)})
     config.model.lidar_pretrained = str(pts_path)
-    fallback = tmp_path / "dla34.pth"
+    fallback = tmp_path / "resnet50.pth"
     model = build_small_model(
         config, 12, 8, dict(type="Pretrained", checkpoint=str(fallback))
     )
-    imagenet = marked_weights(model.img_backbone, "", 3)
-    torch.save({key.replace(".norm", ".bn"): value for key, value in imagenet.items()}, fallback)
-    stem, stem_norm, _ = model.img_backbone.base_layer
+    torch.save(marked_weights(model.img_backbone, "", 3), fallback)
+    stem, stem_norm = model.img_backbone.conv1, model.img_backbone.bn1
     layer = model.view_transform.layers[0]
-    pfn = model.pts_voxel_encoder.pfn_layers[0]
-    pfn_linear = pfn.linear.weight.detach().clone()
+    vfe, second_vfe = model.pts_voxel_encoder.vfe_layers
+    vfe_linear = vfe.linear.weight.detach().clone()
+    second_vfe_linear = second_vfe.linear.weight.detach().clone()
     prefix = "module.pts_bbox_head.transformer.encoder.layers.0."
     spatial = "attentions.1.deformable_attention."
     cam = {
@@ -152,9 +149,9 @@ def test_matching_bevformer_and_pointpillars(cfg, tmp_path, monkeypatch):
     }
     cam.update({k: torch.full_like(p, 42) for k, p in decoys.items()})
     torch.save(dict(state_dict=cam), cam_path)
-    pts = marked_weights(model.pts_voxel_encoder, "voxel_encoder.", 11)
+    pts = marked_weights(vfe, "voxel_encoder.pfn_layers.0.", 11)
     pts["voxel_encoder.pfn_layers.0.linear.weight"] = torch.ones(64, 10)
-    pts["img_backbone.base_layer.1.bias"] = torch.zeros_like(stem_norm.bias)
+    pts["img_backbone.bn1.bias"] = torch.zeros_like(stem_norm.bias)
     torch.save(pts, pts_path)
     messages = []
     monkeypatch.setattr(
@@ -165,8 +162,8 @@ def test_matching_bevformer_and_pointpillars(cfg, tmp_path, monkeypatch):
     model.init_weights()
     for tensor, value in [
         (stem_norm.bias, 3),
-        (stem.weight, 3),
-        (model.img_backbone.level3.tree1.tree1.norm1.weight, 3),
+        (stem.weight, 4),  # The BEVFormer-tiny ResNet stem overrides the ImageNet fallback.
+        (model.img_backbone.layer3[0].bn1.weight, 3),
         (layer.cross_attn.offsets.bias, 5),
         (layer.cross_attn.weights.weight, 6),
         (layer.cross_attn.value_proj.bias, 7),
@@ -174,14 +171,15 @@ def test_matching_bevformer_and_pointpillars(cfg, tmp_path, monkeypatch):
         (layer.ffn[0].weight, 9),
         (layer.ffn[3].bias, 9),
         (layer.norm2.weight, 10),
-        (pfn.norm.weight, 11),
-        (pfn.norm.running_var, 11),
+        (vfe.norm.weight, 11),
+        (vfe.norm.running_var, 11),
     ]:
         assert tensor.eq(value).all()
     assert all(not p.eq(42).all() for p in decoys.values())
-    torch.testing.assert_close(pfn.linear.weight, pfn_linear)
+    torch.testing.assert_close(vfe.linear.weight, vfe_linear)
+    torch.testing.assert_close(second_vfe.linear.weight, second_vfe_linear)
     assert any(
-        "5/6 tensors for pts_voxel_encoder" in msg
+        "5/12 tensors for pts_voxel_encoder" in msg
         and "(64, 10), expected (64, 11)" in msg
         for msg in messages
     )
@@ -189,6 +187,7 @@ def test_matching_bevformer_and_pointpillars(cfg, tmp_path, monkeypatch):
 
 def test_matching_requires_a_parameter_and_can_retry(cfg, tmp_path):
     config = deepcopy(cfg)
+    config.model.camera_pretrained = None
     path = tmp_path / "pillar.pth"
     config.model.lidar_pretrained = dict(
         checkpoint=str(path), prefixes=dict(pts_voxel_encoder="custom"), strict=False
@@ -207,13 +206,14 @@ def test_matching_requires_a_parameter_and_can_retry(cfg, tmp_path):
     pts[prefix + "linear.weight"] = torch.full((64, 11), 3.0)
     torch.save(pts, path)
     model.init_weights()
-    pfn = model.pts_voxel_encoder.pfn_layers[0]
-    assert pfn.linear.weight.eq(3).all()
-    assert pfn.norm.num_batches_tracked.item() == 17
+    vfe = model.pts_voxel_encoder.vfe_layers[0]
+    assert vfe.linear.weight.eq(3).all()
+    assert vfe.norm.num_batches_tracked.item() == 17
 
 
 def test_bevformer_sampling_layout(cfg, tmp_path):
     config = deepcopy(cfg)
+    config.model.lidar_pretrained = None
     path = tmp_path / "encoder.pth"
     config.model.camera_pretrained = str(path)
     # Both layouts have 64 flattened samples. Their head/point axes differ.

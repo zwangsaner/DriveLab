@@ -18,6 +18,7 @@ from bevformer_pillars.models.encoders.image_fpn import GeneralizedLSSFPN
 from bevformer_pillars.models.encoders.view_transform import (
     project_reference_points,
 )
+from bevformer_pillars.models.fusion import SqueezeExcitation
 from bevformer_pillars.tests.helpers import (
     SINGLE_SCALE_CONFIG,
     build_small_model,
@@ -171,10 +172,10 @@ def test_spatial_attention_matches_independent_camera_outputs_and_gradients(num_
         torch.testing.assert_close(grad, ref, rtol=1e-5, atol=1e-6)
 
 
-def test_dla_backbone_feeds_the_neck_at_odd_image_sizes(cfg):
+def test_resnet50_feeds_the_neck_at_odd_image_sizes(cfg):
     model = build_small_model(cfg, 12, 8)
     features = model.img_backbone(torch.randn(2, 3, 65, 95))
-    assert [tuple(feature.shape) for feature in features] == [(2, 128, 9, 12), (2, 256, 5, 6), (2, 512, 3, 3)]
+    assert [tuple(feature.shape) for feature in features] == [(2, 512, 9, 12), (2, 1024, 5, 6), (2, 2048, 3, 3)]
     fused = model.img_neck(features)[0]
     assert fused.shape == (2, 256, 9, 12)
     fused.square().mean().backward()
@@ -217,6 +218,7 @@ def test_empty_box_frame_contributes_to_joint_loss(with_positive):
     assert bool(losses["loss_perspective_centerness"] > 0) == with_positive
     sum(v for k, v in losses.items() if "loss" in k).backward()
     for module in (
+        model.fusion_layer.residual,
         model.bbox_head.heatmap_head,
         model.map_head.seg,
         model.occ_head.predictor,
@@ -229,12 +231,13 @@ def test_empty_box_frame_contributes_to_joint_loss(with_positive):
 
 @pytest.mark.parametrize("depth_supervision", [False, True])
 def test_detection_loss_backward_and_prediction(cfg, depth_supervision, monkeypatch):
+    cfg = deepcopy(cfg)
+    cfg.model.occ_head = None
     if depth_supervision:
-        cfg = deepcopy(cfg)
         cfg.model.sparse_depth_head = dict(type="SparseCameraDepthHead", in_channels=cfg.model.img_neck.out_channels)
     model = build_small_model(cfg, 12, 8)
     model.view_transform.layers.append(deepcopy(model.view_transform.layers[0]))
-    assert model.fusion_layer[0].weight.shape == (256, 512, 3, 3)
+    assert model.fusion_layer[0].weight.shape == (256, 640, 3, 3)
     proj = np.array([[7, 0, 0, 16], [0, 7, 0, 8], [0, 0, 0, 1.0]])
     items = []
     for i in range(2):
@@ -303,6 +306,10 @@ def test_detection_loss_backward_and_prediction(cfg, depth_supervision, monkeypa
         model.view_transform.layers[0].cross_attn.offsets,
         model.pts_voxel_encoder,
         model.pillar_downsample,
+        model.lidar_backbone,
+        model.lidar_neck,
+        model.fusion_layer[-2],
+        model.fusion_layer.residual,
         model.bbox_head,
         model.map_head.project,
         model.map_head.layers[-1].reg,
@@ -334,18 +341,30 @@ def test_detection_loss_backward_and_prediction(cfg, depth_supervision, monkeypa
         )
 
 
+def test_shared_bev_residual_preserves_pretrained_fusion_at_initialization():
+    cfg = Config.fromfile(SINGLE_SCALE_CONFIG)
+    fusion = MODELS.build(cfg.model.fusion_layer).eval()
+    assert isinstance(fusion[-2], SqueezeExcitation)
+    assert fusion[-1] is fusion.residual
+    assert sum(p.numel() for p in fusion.residual.parameters()) == 69_888
+
+    cfg.merge_from_dict({"model.fusion_layer.residual_channels": None})
+    original = MODELS.build(cfg.model.fusion_layer).eval()
+    missing, unexpected = fusion.load_state_dict(original.state_dict(), strict=False)
+    assert not unexpected and missing and all(key.startswith("residual.") for key in missing)
+    inputs = [torch.randn(1, c, 7, 5) for c in fusion.in_channels]
+    with torch.no_grad():
+        torch.testing.assert_close(fusion(inputs), original(inputs), rtol=0, atol=0)
+
+
 def test_single_scale_heads_share_one_bev(tmp_path):
     cfg = Config.fromfile(SINGLE_SCALE_CONFIG)
     cfg.model.occ_head.roi_xy = (0.6, 1.2, 3.6, 3.6)
     saved = tmp_path / "single_scale.py"
     cfg.dump(saved)
     model = build_small_model(Config.fromfile(saved), 12, 8).eval()
-    assert isinstance(model.pts_neck, torch.nn.Identity)
-    convs = [m for m in model.pts_backbone.modules() if isinstance(m, torch.nn.Conv2d)]
-    assert len(convs) == 2
-    for conv in convs:
-        assert conv.in_channels == conv.out_channels == 256
-        assert conv.kernel_size == (3, 3) and conv.stride == (1, 1)
+    assert len(model.lidar_backbone.blocks) == len(model.lidar_neck.deblocks) == 3
+    assert model.fusion_layer.out_channels == 256
 
     projection = np.array([[7, 0, 0, 16], [0, 7, 0, 8], [0, 0, 0, 1.0]])
     sample = Det3DDataSample(metainfo=image_meta([projection, projection], 64, 96))
@@ -446,10 +465,11 @@ def test_default_model_on_nuscenes_demo(cfg):
     with torch.inference_mode():
         result = model.test_step(pseudo_collate([dataset[0]]))
     assert image_shapes == [(6, 3, 448, 768)]
-    assert fusion_shapes == [(1, 256, 184, 100), (1, 256, 184, 100)]
+    assert fusion_shapes == [(1, 256, 184, 100), (1, 384, 184, 100)]
     assert torch.isfinite(result[0].pred_instances_3d.bboxes_3d.tensor).all()
     assert result[0].pred_map_vectors.points.shape == (50, 20, 2)
     assert torch.isfinite(result[0].pred_map_vectors.points).all()
+    assert result[0].pred_occ_semantics.shape == (400, 200, 16)
 
 
 @pytest.mark.parametrize(
@@ -471,7 +491,7 @@ def test_model_optional_heads_without_inactive_labels(occ_cfg, enabled, monkeypa
         if name not in enabled:
             config.model.pop(name)
     model = build_small_model(config, 12, 8).eval()
-    feature = torch.randn(1, 512, 12, 8, requires_grad=True)
+    feature = torch.randn(1, model.fusion_layer.out_channels, 12, 8, requires_grad=True)
     monkeypatch.setattr(model, "extract_feat", lambda *args: [feature])
     s = Det3DDataSample(metainfo={"box_type_3d": LiDARInstance3DBoxes})
     if "bbox_head" in enabled:

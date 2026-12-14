@@ -4,7 +4,7 @@ from mmengine.config import read_base
 from bevformer_pillars.models.heads.occ_head import FlashOCCHead2D
 
 with read_base():
-    from ._base_.bevformer_pillars import model, pretrained, pretrained_checkpoints
+    from ._base_.bevformer_pillars import model, pretrained_checkpoints
     from ._base_.nuscenes_data import (
         occ_evaluator,
         occ_target,
@@ -47,7 +47,7 @@ with read_base():
 
 flashocc_head = dict(
     type=FlashOCCHead2D,
-    in_channels=512,
+    in_channels=model["fusion_layer"]["out_channels"],
     hidden_channels=256,
     num_z=16,
     num_classes=18,
@@ -60,7 +60,12 @@ flashocc_head = dict(
     roi_xy=(-10.0, -10.0, 30.0, 10.0),
 )
 
-model = dict(model, bbox_head=None, map_head=None, occ_head=flashocc_head)
+model = dict(
+    model,
+    camera_pretrained=dict(checkpoint=pretrained_checkpoints["camera"]["bevformer_tiny"]),
+    lidar_pretrained=dict(checkpoint=pretrained_checkpoints["lidar"]),
+    occ_head=flashocc_head,
+)
 dataset = sensor_dataset
 occ_target = dict(
     occ_target,
@@ -79,4 +84,4 @@ test_dataloader = val_dataloader
 val_evaluator = [occ_evaluator]
 test_evaluator = val_evaluator
 
-work_dir = "./work_dirs/bevformerv2_pillars_dla34_nuscenes_occupancy"
+work_dir = "./work_dirs/bevformerv2_pillars_r50_nuscenes_occupancy"

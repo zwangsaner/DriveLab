@@ -2,6 +2,7 @@
 import math
 
 from mmengine.registry import MODELS
+from torch.nn import functional as F
 
 from mmdet3d.models import Base3DDetector
 
@@ -25,9 +26,9 @@ class BEVFormerPillarFusion(Base3DDetector):
         pts_voxel_encoder,
         pts_middle_encoder,
         fusion_layer,
-        pts_backbone,
-        pts_neck,
-        pillar_layer,
+        pts_backbone=None,
+        pts_neck=None,
+        pillar_layer=None,
         bbox_head=None,
         init_cfg=None,
         camera_pretrained=None,
@@ -41,18 +42,27 @@ class BEVFormerPillarFusion(Base3DDetector):
         lidar_height_prior_weight=0.0,
         lidar_height_max_offset=0.0,
         sparse_depth_head=None,
+        pillar_bev_encoder=None,
+        lidar_backbone=None,
+        lidar_neck=None,
     ):
+        if pillar_layer is None:
+            raise TypeError("pillar_layer is required.")
         if data_preprocessor.get("voxel", False):
             raise ValueError("PointToPillars requires raw point input. Set data_preprocessor.voxel=False.")
         super().__init__(data_preprocessor=data_preprocessor, init_cfg=init_cfg)
         camera = branch_checkpoint(camera_pretrained, ("img_backbone", "img_neck", "view_transform"))
-        lidar = branch_checkpoint(lidar_pretrained, ("pts_voxel_encoder", "pillar_downsample"))
+        lidar_modules = ("pts_voxel_encoder", "pillar_downsample")
+        if pillar_bev_encoder is not None:
+            lidar_modules += ("pillar_bev_encoder",)
+        if lidar_backbone is not None:
+            lidar_modules += ("lidar_backbone", "lidar_neck")
+        lidar = branch_checkpoint(lidar_pretrained, lidar_modules)
         self._branch_checkpoints = [cfg for cfg in (camera, lidar) if cfg]
         self.img_backbone = MODELS.build(img_backbone)
         self.img_neck = MODELS.build(img_neck)
         self.view_transform = MODELS.build(view_transform)
         self.pillar_layer = MODELS.build(pillar_layer)
-        # Keep the official CenterPoint state-dict path for the pillar PFN.
         self.pts_voxel_encoder = MODELS.build(pts_voxel_encoder)
         self.pts_middle_encoder = MODELS.build(pts_middle_encoder)
 
@@ -70,17 +80,29 @@ class BEVFormerPillarFusion(Base3DDetector):
             self.lidar_height_prior = KeyframeHeightPrior(bev_range, bev_shape, lidar_height_prior_weight)
         if lidar_height_max_offset:
             self.lidar_height_offsets = KeyframeHeightOffsets(bev_range, bev_shape, lidar_height_max_offset)
+        pillar_channels = fusion_layer["in_channels"][1] if lidar_backbone is None else lidar_backbone["in_channels"]
         self.pillar_resampler, self.pillar_downsample = build_pillar_projection(
             self.pillar_layer,
             self.pts_middle_encoder,
             pts_voxel_encoder,
             bev_range=self.view_transform.point_cloud_range,
             bev_shape=bev_shape,
-            out_channels=fusion_layer["in_channels"][1],
+            out_channels=pillar_channels,
         )
+        self.pillar_bev_encoder = (
+            MODELS.build(pillar_bev_encoder, default_args=dict(channels=pillar_channels))
+            if pillar_bev_encoder is not None
+            else None
+        )
+        self.lidar_backbone = MODELS.build(lidar_backbone) if lidar_backbone is not None else None
+        self.lidar_neck = MODELS.build(lidar_neck) if lidar_neck is not None else None
+        if self.lidar_backbone is not None:
+            nx, ny = bev_shape
+            stride = math.prod(lidar_backbone["layer_strides"])
+            self._lidar_bev_padding = (0, -nx % stride, 0, -ny % stride)
         self.fusion_layer = MODELS.build(fusion_layer)
-        self.pts_backbone = MODELS.build(pts_backbone)
-        self.pts_neck = MODELS.build(pts_neck)
+        self.pts_backbone = MODELS.build(pts_backbone) if pts_backbone is not None else None
+        self.pts_neck = MODELS.build(pts_neck) if pts_neck is not None else None
         self.bbox_head = MODELS.build(bbox_head) if bbox_head is not None else None
         self.perspective_head = (
             MODELS.build(perspective_head) if bbox_head is not None and perspective_head is not None else None
@@ -178,13 +200,20 @@ class BEVFormerPillarFusion(Base3DDetector):
         return self._encode_pillars(*self._pack_pillars(points), batch_size)
 
     def _encode_pillars(self, features, counts, coords, batch_size):
-        if len(coords):
-            pillars = self.pts_voxel_encoder(features, counts, coords)
-        else:
-            pillars = features.new_empty((0, self.pts_middle_encoder.in_channels))
+        pillars = self.pts_voxel_encoder(features, counts, coords)
         pillar_yx = self.pts_middle_encoder(pillars, coords, batch_size)
         pooled = self.pillar_resampler(pillar_yx)
-        return self.pillar_downsample(pooled).transpose(2, 3).contiguous()
+        lidar_yx = self.pillar_downsample(pooled)
+        if self.pillar_bev_encoder is not None:
+            lidar_yx = self.pillar_bev_encoder(lidar_yx)
+        if self.lidar_backbone is not None:
+            ny, nx = lidar_yx.shape[-2:]
+            # Pad the upper edges so the FPN scales agree and the grid origin stays fixed.
+            if any(self._lidar_bev_padding):
+                lidar_yx = F.pad(lidar_yx, self._lidar_bev_padding)
+            (lidar_yx,) = self.lidar_neck(self.lidar_backbone(lidar_yx))
+            lidar_yx = lidar_yx[..., :ny, :nx]
+        return lidar_yx.transpose(2, 3).contiguous()
 
     def extract_feat(self, batch_inputs_dict, batch_data_samples):
         metas = [sample.metainfo for sample in batch_data_samples]
@@ -272,7 +301,9 @@ class BEVFormerPillarFusion(Base3DDetector):
         else:
             lidar_xy = self._encode_pillars(*pillars, batch_size)
         fused = self.fusion_layer([camera_xy, lidar_xy])
-        return self.pts_neck(self.pts_backbone(fused))
+        if self.pts_backbone is not None:
+            return self.pts_neck(self.pts_backbone(fused))
+        return [fused]
 
     def _features_for_head(self, name, feats):
         window = self._head_bev_windows.get(name)

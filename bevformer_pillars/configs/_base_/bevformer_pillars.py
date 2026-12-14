@@ -1,12 +1,12 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 # Fused BEV uses (nx, ny); PointPillarsScatter and map masks use (ny, nx).
 from mmcv.cnn.bricks.wrappers import ConvTranspose2d
+from mmdet.models.backbones import ResNet
 from mmengine.config import read_base
 from mmengine.model import PretrainedInit
 from torch.nn import BatchNorm2d, Conv2d
 
 from bevformer_pillars.models.detector import BEVFormerPillarFusion
-from bevformer_pillars.models.encoders.dla import DLA34
 from bevformer_pillars.models.encoders.image_fpn import GeneralizedLSSFPN
 from bevformer_pillars.models.encoders.pillar import PointToPillars
 from bevformer_pillars.models.encoders.view_transform import (
@@ -18,7 +18,7 @@ from mmdet3d.models.backbones import SECOND
 from mmdet3d.models.data_preprocessors import Det3DDataPreprocessor
 from mmdet3d.models.middle_encoders import PointPillarsScatter
 from mmdet3d.models.necks import SECONDFPN
-from mmdet3d.models.voxel_encoders import PillarFeatureNet
+from mmdet3d.models.voxel_encoders import HardVFE
 
 with read_base():
     from ..bev_grid import (
@@ -33,13 +33,9 @@ with read_base():
         voxel_size,
     )
 
-# Optional overrides resolved by BEVTaskRunner.
-pretrained = None
 pretrained_checkpoints = dict(
     camera=dict(
-        imagenet=(
-            "https://storage.openvinotoolkit.org/repositories/open_model_zoo/public/2022.1/dla-34/dla34-ba72cf86.pth"
-        ),
+        imagenet="torchvision://resnet50",
         bevformer_tiny="https://github.com/zhiqi-li/storage/releases/download/v1.0/bevformer_tiny_epoch_24.pth",
     ),
     # Official nuScenes CenterPoint-Pillar (0.2 m, Circle NMS).
@@ -56,8 +52,6 @@ bev_channels = 256
 
 model = dict(
     type=BEVFormerPillarFusion,
-    camera_pretrained=dict(checkpoint=None),
-    lidar_pretrained=dict(checkpoint=None),
     data_preprocessor=dict(
         _scope_="mmdet3d",
         type=Det3DDataPreprocessor,
@@ -76,14 +70,18 @@ model = dict(
         max_pillars=(60000, 80000),
     ),
     img_backbone=dict(
-        type=DLA34,
-        out_indices=(3, 4, 5),
+        _scope_="mmdet",
+        type=ResNet,
+        depth=50,
+        out_indices=(1, 2, 3),  # C3, C4, C5 at strides 8, 16, 32
+        frozen_stages=-1,
+        norm_eval=False,
         init_cfg=dict(type=PretrainedInit, checkpoint=pretrained_checkpoints["camera"]["imagenet"]),
     ),
     img_neck=dict(
         _scope_="mmengine",
         type=GeneralizedLSSFPN,
-        in_channels=[128, 256, 512],
+        in_channels=[512, 1024, 2048],
         out_channels=camera_embed_dims,
         num_outs=2,
         upsample_cfg=dict(mode="bilinear", align_corners=False),
@@ -110,14 +108,13 @@ model = dict(
     ),
     pts_voxel_encoder=dict(
         _scope_="mmdet3d",
-        type=PillarFeatureNet,
+        type=HardVFE,
         in_channels=5,
-        feat_channels=(64,),
+        feat_channels=(64, 64),
         voxel_size=voxel_size,
         point_cloud_range=pillar_grid_range,
         with_cluster_center=True,
         with_voxel_center=True,
-        legacy=False,
     ),
     pts_middle_encoder=dict(
         _scope_="mmdet3d",
@@ -125,33 +122,33 @@ model = dict(
         in_channels=64,
         output_shape=grid_size[1::-1],
     ),
-    fusion_layer=dict(
-        _scope_="mmengine",
-        type=ConvFuser,
-        in_channels=[camera_embed_dims, 256],
-        out_channels=bev_channels,
-    ),
-    pts_backbone=dict(
+    # The grid-aligned pillar projection supplies the first convolution of stage one.
+    lidar_backbone=dict(
         _scope_="mmdet3d",
         type=SECOND,
-        in_channels=bev_channels,
-        out_channels=[128, 256],
-        layer_nums=[5, 5],
-        layer_strides=[1, 2],
+        in_channels=64,
+        out_channels=[64, 128, 256],
+        layer_nums=[2, 5, 5],
+        layer_strides=[1, 2, 2],
         norm_cfg=dict(type=BatchNorm2d, eps=0.001, momentum=0.01),
         conv_cfg=dict(type=Conv2d, bias=False),
     ),
-    pts_neck=dict(
+    lidar_neck=dict(
         _scope_="mmdet3d",
         type=SECONDFPN,
-        in_channels=[128, 256],
-        out_channels=[256, 256],
-        upsample_strides=[1, 2],
+        in_channels=[64, 128, 256],
+        out_channels=[128, 128, 128],
+        upsample_strides=[1, 2, 4],
         use_conv_for_no_stride=True,
         norm_cfg=dict(type=BatchNorm2d, eps=0.001, momentum=0.01),
         upsample_cfg=dict(type=ConvTranspose2d, bias=False),
     ),
-    bbox_head=None,
-    map_head=None,
-    occ_head=None,
+    fusion_layer=dict(
+        _scope_="mmengine",
+        type=ConvFuser,
+        in_channels=[camera_embed_dims, 384],
+        out_channels=bev_channels,
+        with_se=True,
+        residual_channels=64,
+    ),
 )

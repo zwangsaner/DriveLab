@@ -7,7 +7,7 @@ from mmengine.config import Config
 from mmengine.runner import Runner
 from torch.nn import Linear
 from bevformer_pillars.engine.task_runner import BEVTaskRunner
-from bevformer_pillars.tests.helpers import BASE_CONFIG
+from bevformer_pillars.tests.helpers import SINGLE_SCALE_CONFIG
 from bevformer_pillars.tools import test as test_cli
 from bevformer_pillars.tools import train as train_cli
 
@@ -116,7 +116,7 @@ def test_ceph_keeps_config_scope_and_updates_point_loader(monkeypatch):
     runner = Mock()
     monkeypatch.setattr(train_cli, "BEVTaskRunner", runner)
     monkeypatch.setenv("LOCAL_RANK", "0")
-    train_cli.main([str(BASE_CONFIG), "--ceph"])
+    train_cli.main([str(SINGLE_SCALE_CONFIG), "--ceph"])
 
     cfg = runner.from_cfg.call_args.args[0]
     assert cfg.default_scope == "mmengine"
@@ -126,7 +126,8 @@ def test_ceph_keeps_config_scope_and_updates_point_loader(monkeypatch):
 
 
 def test_tta_wraps_resolved_model_and_only_replaces_test_pipeline(monkeypatch, tmp_path):
-    cfg = Config.fromfile(BASE_CONFIG)
+    cfg = Config.fromfile(SINGLE_SCALE_CONFIG)
+    cfg.model.occ_head = None
     cfg.enable_occ = True
     cfg.tta_model = dict(type="ExampleTTAModel")
     cfg.tta_pipeline = [dict(type="ExampleTestTimeAug")]

@@ -7,6 +7,8 @@ from mmengine.logging import print_log
 from mmengine.runner import CheckpointLoader
 from torch.nn.modules.utils import consume_prefix_in_state_dict_if_present
 
+from mmdet3d.models.voxel_encoders import HardVFE
+
 from .encoders.dla import DLA34
 
 _BEVFORMER_ENCODER = "pts_bbox_head.transformer.encoder.layers."
@@ -97,6 +99,9 @@ def _source_keys(target, module, names, prefix, state, bevformer):
         keys = {name: base + name for name in names}
         if isinstance(module, DLA34):
             keys = {name: key if key in state else base + module.imagenet_key(name) for name, key in keys.items()}
+        elif isinstance(module, HardVFE) and not any(key in state for key in keys.values()):
+            # CenterPoint-Pillar supplies the first VFE's pointwise linear layer and BN.
+            keys = {name: base + name.replace("vfe_layers.0.", "pfn_layers.0.", 1) for name in names}
         if prefix is not None or any(k in state for k in keys.values()):
             return keys
     return {}

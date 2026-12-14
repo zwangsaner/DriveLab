@@ -4,7 +4,7 @@ from mmengine.config import read_base
 from bevformer_pillars.models.heads.map_head import MapTRv2Head
 
 with read_base():
-    from ._base_.bevformer_pillars import model, pretrained, pretrained_checkpoints
+    from ._base_.bevformer_pillars import model, pretrained_checkpoints
     from ._base_.nuscenes_data import (
         map_evaluator,
         map_target,
@@ -49,7 +49,7 @@ with read_base():
 
 maptr_head = dict(
     type=MapTRv2Head,
-    in_channels=512,
+    in_channels=model["fusion_layer"]["out_channels"],
     point_cloud_range=point_cloud_range,
     bev_grid_range=bev_grid_range,
     num_classes=len(map_classes),
@@ -63,7 +63,7 @@ maptr_head = dict(
     bev_seg_weight=1.0,
 )
 
-model = dict(model, bbox_head=None, map_head=maptr_head, occ_head=None)
+model = dict(model, map_head=maptr_head)
 dataset = sensor_dataset
 train_pipeline = [*sensor_transforms, map_target, pack_sensor_inputs]
 train_dataloader = dict(
@@ -75,4 +75,4 @@ test_dataloader = val_dataloader
 val_evaluator = [map_evaluator]
 test_evaluator = val_evaluator
 
-work_dir = "./work_dirs/bevformerv2_pillars_dla34_nuscenes_map"
+work_dir = "./work_dirs/bevformerv2_pillars_r50_nuscenes_map"

@@ -416,7 +416,7 @@ def test_projection_after_real_transforms(tmp_path, image_flip, lidar_aug):
     ids=["default_2x2", "one_to_one", "area_2.4"],
 )
 def test_rectangular_camera_and_pillar_cells_align(cfg, stride, kernel_size):
-    nx, ny = 12, 8
+    nx, ny = 14, 10
     model = build_small_model(cfg, nx, ny, pillar_stride=stride).eval()
     projection = model.pillar_downsample[0]
     assert projection.kernel_size == projection.stride == (kernel_size,) * 2
@@ -437,9 +437,11 @@ def test_rectangular_camera_and_pillar_cells_align(cfg, stride, kernel_size):
         delta = view(marked, [meta], (ny, nx)) - view(blank, [meta], (ny, nx))
         assert (delta[0].abs().amax(0) > 1e-5).nonzero().tolist() == [[ix, iy]]
 
-        pfn = model.pts_voxel_encoder.pfn_layers[0].linear
-        pfn.weight.zero_()
-        pfn.weight[0, 3] = 1  # encode only the intensity marker
+        first, second = model.pts_voxel_encoder.vfe_layers
+        first.linear.weight.zero_()
+        first.linear.weight[0, 3] = 1  # encode only the intensity marker
+        second.linear.weight.zero_()
+        second.linear.weight[0, 64] = 1  # read the pillar's pooled intensity
         projection.weight.fill_(1)
         dx_pillar, dy_pillar = model.pillar_layer.pillar_size
         # Use all pillars lying wholly inside this camera query footprint.
@@ -463,18 +465,23 @@ def test_rectangular_camera_and_pillar_cells_align(cfg, stride, kernel_size):
         assert sorted(coords[coords[:, 0] == 0].tolist()) == [
             [0, 0, y, x] for x, y in cells
         ]
+        projected = []
+        hook = model.pillar_downsample.register_forward_hook(lambda _, args, output: projected.append(output))
         lidar = model.extract_pts_feat(scenes, batch_size=len(scenes))
+        hook.remove()
+        assert lidar.shape == (len(scenes), 384, nx, ny)
         old = dict(voxels=features, num_points=counts, coors=coords)
         torch.testing.assert_close(model.extract_pts_feat(old, len(scenes)), lidar)
         old["coors"] = coords.clone()
         old["coors"][0, 1] = 1
         with pytest.raises(ValueError, match="z=0"):
             model.extract_pts_feat(old, len(scenes))
-        for bev in lidar[:-2]:
+        aligned = projected[0].transpose(2, 3)
+        for bev in aligned[:-2]:
             assert bev.abs().amax(0).nonzero().tolist() == [[ix, iy]]
-        torch.testing.assert_close(lidar[0], lidar[1:-2].sum(0))
-        assert lidar[-2].abs().amax(0).nonzero().tolist() == [[ix + 1, iy]]
-        assert lidar[-1].count_nonzero() == 0
+        torch.testing.assert_close(aligned[0], aligned[1:-2].sum(0))
+        assert aligned[-2].abs().amax(0).nonzero().tolist() == [[ix + 1, iy]]
+        assert aligned[-1].count_nonzero() == 0
 
 
 def test_camera_visibility_is_per_sample_and_excludes_padding(cfg):

@@ -10,7 +10,8 @@ from mmdet3d.structures import LiDARInstance3DBoxes, LiDARPoints
 from mmengine.dataset import Compose
 from bevformer_pillars import PointToPillars
 from bevformer_pillars.datasets.transforms import FilterLidarRange
-from bevformer_pillars.models.encoders.pillar import PillarAreaPool
+from bevformer_pillars.models.encoders.pillar import MaskedPillarFeatureNet, PillarAreaPool, PillarBEVEncoder
+from bevformer_pillars.tests.helpers import build_small_model
 
 
 def test_roi_in_training_pillars_and_decoded_boxes(cfg):
@@ -129,6 +130,58 @@ def test_detector_requires_explicit_pillar_layer(cfg):
     config.pop("pillar_layer")
     with pytest.raises(TypeError, match="pillar_layer"):
         MODELS.build(config)
+
+
+@pytest.mark.parametrize("training", [True, False])
+def test_legacy_pfn_padding_is_excluded_from_normalization_and_pooling(cfg, training):
+    config = dict(
+        cfg.model.pts_voxel_encoder, type=MaskedPillarFeatureNet, _scope_="mmengine", feat_channels=(64,), legacy=False,
+    )
+    pfn = MODELS.build(config).train(training)
+    layer = pfn.pfn_layers[0]
+    with torch.no_grad():
+        layer.linear.weight[0].zero_()
+        layer.linear.weight[0, 3] = -1
+        layer.norm.bias[0] = 2
+    reference = deepcopy(pfn)
+    points = torch.tensor([
+        [[0.0, 0.0, 0.1, 1.0, 0.0], [0.1, 0.0, 0.3, 3.0, 0.1]],
+        [[0.3, 0.0, 0.2, 2.0, 0.0], [0.4, 0.0, 0.4, 4.0, 0.1]],
+    ])
+    counts = torch.tensor([2, 2], dtype=torch.int32)
+    coords = torch.tensor([[0, 0, 100, 100], [0, 0, 100, 101]], dtype=torch.int32)
+    padded = torch.nn.functional.pad(points, (0, 0, 0, 30)).requires_grad_()
+    actual = pfn(padded, counts, coords)
+    torch.testing.assert_close(actual, reference(points, counts, coords))
+    torch.testing.assert_close(layer.norm.running_mean, reference.pfn_layers[0].norm.running_mean)
+    torch.testing.assert_close(layer.norm.running_var, reference.pfn_layers[0].norm.running_var)
+    actual[:, 0].sum().backward()
+    assert padded.grad[:, :2].abs().sum() > 0
+    assert padded.grad[:, 2:].count_nonzero() == 0
+
+
+@pytest.mark.parametrize("point_count", [0, 1])
+def test_sparse_lidar_batches_keep_vfe_in_backward(cfg, point_count):
+    model = build_small_model(cfg, 12, 8).train()
+    points = torch.tensor([[0.4, 0.4, 0.0, 1.0, 0.0]])[:point_count]
+    bev = model.extract_pts_feat([points], batch_size=1)
+    assert bev.shape == (1, 384, 12, 8)
+    bev.square().mean().backward()
+    assert all(p.grad is not None and torch.isfinite(p.grad).all() for p in model.pts_voxel_encoder.parameters())
+
+
+def test_legacy_lidar_bev_encoder_keeps_the_grid_and_reads_neighboring_cells():
+    encoder = PillarBEVEncoder(channels=256, hidden_channels=64).eval()
+    bev = torch.zeros(1, 256, 5, 7)
+    bev[0, 0, 2, 4] = 1
+    with torch.no_grad():
+        torch.testing.assert_close(encoder(bev), bev)
+        for module in encoder.modules():
+            if isinstance(module, torch.nn.Conv2d):
+                module.weight.fill_(1)
+        delta = encoder(bev) - bev
+    assert delta.shape == bev.shape
+    assert delta[0, 0].nonzero().tolist() == [[y, x] for y in range(1, 4) for x in range(3, 6)]
 
 
 def test_fractional_pillar_footprint_and_front_boundary(cfg):

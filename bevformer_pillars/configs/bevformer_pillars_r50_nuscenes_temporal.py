@@ -116,4 +116,4 @@ val_dataloader = dict(
 )
 test_dataloader = val_dataloader
 
-work_dir = "./work_dirs/bevformerv2_pillars_dla34_nuscenes_temporal"
+work_dir = "./work_dirs/bevformerv2_pillars_r50_nuscenes_temporal"

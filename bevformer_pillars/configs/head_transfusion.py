@@ -13,7 +13,7 @@ from bevformer_pillars.models.heads.transfusion_decoder import TransformerDecode
 from mmdet3d.structures.ops import BboxOverlaps3D
 
 with read_base():
-    from ._base_.bevformer_pillars import model, pretrained, pretrained_checkpoints
+    from ._base_.bevformer_pillars import model, pretrained_checkpoints
     from ._base_.nuscenes_data import (
         bbox_evaluator,
         detection_transforms,
@@ -59,7 +59,7 @@ transfusion_head = dict(
     type=AlignedTransFusionHead,
     num_proposals=200,
     auxiliary=True,
-    in_channels=512,
+    in_channels=model["fusion_layer"]["out_channels"],
     hidden_channel=128,
     num_classes=len(class_names),
     nms_kernel_size=3,
@@ -131,7 +131,7 @@ transfusion_head = dict(
     loss_bbox=dict(_scope_="mmdet", type=L1Loss, reduction="mean", loss_weight=0.25),
 )
 
-model = dict(model, bbox_head=transfusion_head, map_head=None, occ_head=None)
+model = dict(model, bbox_head=transfusion_head)
 train_pipeline = [*detection_transforms, pack_detection_inputs]
 train_dataloader = dict(
     train_dataloader,
@@ -143,4 +143,4 @@ train_dataloader = dict(
 val_evaluator = [bbox_evaluator]
 test_evaluator = val_evaluator
 
-work_dir = "./work_dirs/bevformerv2_pillars_dla34_nuscenes_detection"
+work_dir = "./work_dirs/bevformerv2_pillars_r50_nuscenes_detection"
