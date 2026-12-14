@@ -1,0 +1,45 @@
+# Sparse Camera
+
+六路相机共享 ResNet-50 和两层图像特征。检测、在线矢量地图和占用三个分支直接投影查询点取样，全程不构建稠密 BEV 特征。推理只读图像、标定和时序元数据。训练可用关键帧 LiDAR 做深度监督。
+
+[主配置](configs/sparse_camera_r50_mdc610.py) · [范围和类别](configs/task_ranges.py) · [网络实现](models/sparse_camera.py) · [部署设计与验证](docs/sparse_camera_mdc610.md)
+
+| 任务 | 自车坐标范围，单位为米 | 查询配置 |
+| --- | --- | --- |
+| 3D 检测 | X [-30, 80)，Y [-30, 30)，Z [-1, 5.4) | 768 个全域框和 132 个局部框 |
+| 在线矢量地图 | X [-30, 80)，Y [-30, 30) | 64 条线，每条 20 点 |
+| 近场 OCC | X [-10.2, 30)，Y [-10.2, 10.2)，Z [-2, 4.4) | 3,200 个 4³ 块，0.2 米，九类 |
+
+## 运行
+
+使用仓库的 Python 环境，在包含 `sparse_camera/` 的根目录执行命令。模型、配置、数据变换、训练和评估入口均在本目录中。默认输出路径沿用 `work_dirs/sparse_camera_mdc/`，以便继续使用已有的位置先验和权重。
+
+准备 nuScenes v2 格式的 `nuscenes_infos_train.pkl`、`nuscenes_infos_val.pkl` 和原始相机图像。地图训练与评估需要 `maps/expansion`。OCC 需要 PanoBench nuScenes vs_0.2 标签。开启深度监督时还需 `samples/LIDAR_TOP` 点云。图像主干默认读取 torchvision ImageNet V1 权重。
+
+```bash
+export NUSCENES_ROOT=data/nuscenes
+export PANOBENCH_OCC_ROOT=data/canonical_occ/panobench_nuscenes/vs_0.2
+cfg=sparse_camera/configs/sparse_camera_r50_mdc610.py
+out=work_dirs/sparse_camera_mdc
+
+# 可选。只从训练集生成 OCC 初始位置统计
+python -m sparse_camera.tools.analyze_occ_capacity "$PANOBENCH_OCC_ROOT" \
+    --train-prior "$out/occ_train_counts.npy" --workers 8
+
+python -m sparse_camera.tools.train "$cfg"
+python -m sparse_camera.tools.test "$cfg" "$out/epoch_20.pth"
+```
+
+训练时追加 `--cfg-options model.sparse_depth_head=None` 可关闭深度监督和点云读取。按需将 `model.bbox_head`、`model.map_head` 或 `model.occ_head` 设为 `None` 关闭对应任务。评估部分任务时，使用该次训练在输出目录保存的配置。仅在图像上做裁剪、翻转和颜色增强，OCC 标签直接从对齐的自车系窗口读取。
+
+## 测试与导出
+
+```bash
+python -m pytest -q sparse_camera/tests
+python -m sparse_camera.tools.export_sparse_camera "$out/camera.onnx" \
+    --config "$cfg" --checkpoint "$out/epoch_20.pth"
+```
+
+整图导出需要 ONNX 和 ONNX Runtime，要求三个任务头同时启用。未训练时可以将 `--checkpoint "$out/epoch_20.pth"` 换成 `--smoke` 来验证图转换。现有测试用 OM 只用于接口与编译验证。MDC 610 的 150 ms 为端到端目标，需在实板测量。
+
+[精度调研](docs/sparse_camera_research.md)、[三任务高分辨率对照](docs/sparse_camera_perception.md)和[检测分支对照](docs/sparse_camera_detection.md)保留了其他结构的设计依据。当前可运行版本以主配置为准。
