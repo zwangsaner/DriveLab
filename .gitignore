@@ -11,6 +11,6 @@
 !/work_dirs/panobench_occ_lovasz_resume_20261203/run_continue.sh
 !/work_dirs/panobench_occ_lovasz_resume_20261203/to4000.py
 !/work_dirs/panobench_occ_lovasz_resume_20261203/to6000.py
-/adtask.egg-info/
+/drivetasklab.egg-info/
 scripts/*
 !scripts/setup-cuda.sh

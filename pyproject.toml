@@ -1,5 +1,5 @@
 [project]
-name = "adtask"
+name = "drivetasklab"
 version = "0.1.0"
 requires-python = ">=3.12,<3.13"
 dependencies = [
@@ -15,6 +15,7 @@ dependencies = [
     "shapely",
     "torch==2.7.1+cu128",
     "torchvision==0.22.1+cu128",
+    "trackio==0.45.1",
 ]
 
 [dependency-groups]
