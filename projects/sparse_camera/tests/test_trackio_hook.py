@@ -2,7 +2,9 @@
 
 from types import SimpleNamespace
 
+import numpy as np
 import torch
+import trimesh
 from mmengine.config import Config
 from mmengine.logging import MessageHub
 from mmengine.runner import LogProcessor
@@ -146,6 +148,7 @@ def test_sparse_camera_trackio_hook_logs_scalars_and_three_task_bev_visuals(tmp_
         project="sparse-camera-test",
         run_name="unit-run",
         store_dir=store_dir,
+        preview_indices=(0,),
         interval=1,
         strict=True,
     )
@@ -213,7 +216,20 @@ def test_sparse_camera_trackio_hook_logs_scalars_and_three_task_bev_visuals(tmp_
     hook.after_train_iter(runner, batch_idx=0)
     runner.iter = 10
     hook.before_val_epoch(runner)
-    hook.after_val_iter(runner, batch_idx=0, data_batch={"inputs": {}}, outputs=[_sample_prediction(0)])
+    sample = _sample_prediction(0)
+    # Validation carries camera inputs only. A preview can read the raw keyframe from its metadata.
+    raw_points = np.array([[1, 0, 0, 0, 0], [0, 2, 1, 0, 0], [np.nan, 0, 0, 0, 0]], dtype="<f4")
+    raw_points.tofile(tmp_path / "frame.bin")
+    pose = np.array([[0, -1, 0, 2], [1, 0, 0, 1], [0, 0, 1, 0.5], [0, 0, 0, 1]])
+    dataset.data_prefix = dict(pts=str(tmp_path))
+    dataset.get_data_info = lambda idx: dict(
+        token=sample.token, lidar_points=dict(lidar_path="frame.bin", num_pts_feats=5, lidar2ego=pose)
+    )
+    sample.set_metainfo(dict(lidar_aug_matrix=np.diag([1, -1, 1, 1])))
+    camera = torch.tensor([[64.0, -60, 0, 0], [32.0, 0, -60, 90], [1.0, 0, 0, 0]])
+    sample.set_metainfo(dict(ego2img=camera.repeat(6, 1, 1).numpy(), bev_frame="ego"))
+    images = [torch.zeros((6, 3, 64, 128), dtype=torch.uint8)]
+    hook.after_val_iter(runner, batch_idx=0, data_batch={"inputs": {"img": images}}, outputs=[sample])
     hook.after_val_epoch(
         runner,
         metrics={
@@ -226,9 +242,41 @@ def test_sparse_camera_trackio_hook_logs_scalars_and_three_task_bev_visuals(tmp_
     hook.after_train(runner)
 
     preview_dir = work_dir / "trackio_previews" / "epoch_1_iter_10"
-    for name in ("detection_bev.png", "vector_map_bev.png", "occupancy_bev.png", "multitask_bev.png"):
+    for name in (
+        "detection_bev.png",
+        "vector_map_bev.png",
+        "occupancy_bev.png",
+        "occupancy_voxels.png",
+        "multitask_bev.png",
+        "camera_projection.png",
+        "ground_truth.glb",
+        "prediction.glb",
+        "det_map_ground_truth.glb",
+        "det_map_prediction.glb",
+        "occupancy_ground_truth.glb",
+        "occupancy_prediction.glb",
+    ):
         path = preview_dir / name
         assert path.is_file() and path.stat().st_size > 10_000
+
+    for name in ("ground_truth", "prediction"):
+        full = trimesh.load_scene(preview_dir / f"{name}.glb", process=False).geometry
+        cloud = trimesh.load_scene(preview_dir / f"det_map_{name}.glb", process=False).geometry
+        voxels = trimesh.load_scene(preview_dir / f"occupancy_{name}.glb", process=False).geometry
+        assert "LiDAR" not in full
+        assert "Box outlines · car" in cloud and "Box outlines · pedestrian" in cloud
+        assert any(key.startswith("Map ·") for key in cloud)
+        assert not any(key.startswith(("Camera ·", "Frustum ·", "Occupancy ·")) for key in cloud)
+        # LiDAR -> ego -> BEV augmentation -> glTF (x, z, -y). Non-finite points are filtered.
+        np.testing.assert_allclose(cloud["LiDAR"].vertices, [[2, 0.5, 2], [0, 1.5, 1]])
+        assert not np.array_equal(*cloud["LiDAR"].colors)
+        assert "Box outlines · car" in full and "Box outlines · pedestrian" in full
+        assert any(key.startswith("Map ·") for key in full)
+        assert sum(key.startswith("Camera ·") for key in full) == 6
+        assert not any(key.startswith("Occupancy ·") for key in full)
+        assert any(key.startswith("Occupancy ·") for key in voxels)
+        assert not any(key.startswith(("Map ·", "Camera ·", "Frustum ·", "LiDAR", "Boxes ·")) for key in voxels)
+        assert "Box outlines · car" in voxels and "Box outlines · pedestrian" not in voxels
 
     logs = SQLiteStorage.get_logs("sparse-camera-test", run="unit-run")
     logged_keys = {k for row in logs for k in row}
@@ -244,5 +292,13 @@ def test_sparse_camera_trackio_hook_logs_scalars_and_three_task_bev_visuals(tmp_
         "visuals/detection_bev",
         "visuals/vector_map_bev",
         "visuals/occupancy_bev",
+        "visuals/occupancy_voxels",
         "visuals/multitask_bev",
+        "visuals/camera_projection",
+        "visuals/ground_truth_3d",
+        "visuals/prediction_3d",
+        "visuals/det_map_ground_truth_3d",
+        "visuals/det_map_prediction_3d",
+        "visuals/occupancy_ground_truth_3d",
+        "visuals/occupancy_prediction_3d",
     }.issubset(logged_keys)

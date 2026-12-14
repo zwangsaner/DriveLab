@@ -77,21 +77,21 @@ PANOBENCH_OCC_NAMES = (
 )
 PANOBENCH_OCC_COLORS = (
     "#EEF2F6",
-    "#AD775D",
-    "#F7D05D",
+    "#ED8058",
+    "#F3B148",
     "#CA6154",
-    "#118387",
+    "#25C4AF",
     "#D78638",
     "#C39BDE",
-    "#AF4980",
+    "#EC6096",
     "#EFAC59",
     "#624F9D",
     "#4F65A0",
-    "#9CB5D1",
-    "#A9B2BB",
-    "#D7C2A1",
+    "#93B5DB",
+    "#B3ABC9",
+    "#E5BE91",
     "#BA9878",
-    "#637284",
+    "#778BA8",
     "#4E8F58",
     "#26364A",
 )
@@ -360,6 +360,55 @@ def _filter_boxes_in_roi(boxes, labels=None, scores=None, bounds_xy=None):
     return boxes, labels_np, scores_np
 
 
+def _select_boxes(boxes, labels, scores, score_thr):
+    scores = _to_numpy(scores)
+    if boxes is None or scores is None:
+        return boxes, _to_numpy(labels), scores
+    keep = scores >= score_thr
+    return (
+        boxes[torch.from_numpy(keep).to(boxes.tensor.device)],
+        _to_numpy(labels)[keep] if labels is not None else None,
+        scores[keep],
+    )
+
+
+def _select_vectors(vectors, score_thr):
+    return vectors[vectors.scores >= score_thr] if hasattr(vectors, "scores") else vectors
+
+
+def comparison_layers(detection, vector_map, score_thr):
+    """Use the same GT and score-filtered predictions in BEV, cameras and 3D."""
+    det = detection or {}
+    lines = vector_map or {}
+    boxes, labels, scores = _select_boxes(
+        det.get("pred_boxes"), det.get("pred_labels"), det.get("pred_scores"), score_thr
+    )
+    return (
+        (det.get("gt_boxes"), _to_numpy(det.get("gt_labels")), None, lines.get("gt_vectors")),
+        (boxes, labels, scores, _select_vectors(lines.get("pred_vectors"), score_thr)),
+    )
+
+
+def _scene_legend(detection, vector_map, layers):
+    handles = []
+    if detection is not None:
+        present = {int(label) for _, labels, _, _ in layers if labels is not None for label in labels}
+        for idx, name in enumerate(detection.get("class_names", DETECTION_CLASSES)):
+            if idx in present:
+                color = DETECTION_COLORS[idx % len(DETECTION_COLORS)]
+                handles.append(
+                    Patch(
+                        facecolor=_hex_to_rgba(color, 0.3), edgecolor=color, linewidth=1.3, label=name.replace("_", " ")
+                    )
+                )
+    if vector_map is not None:
+        handles.extend(
+            Line2D([], [], color=color, linewidth=2.0, label=name.replace("_", " "))
+            for color, name in zip(MAP_COLORS, vector_map.get("map_classes", MAP_CLASSES))
+        )
+    return handles
+
+
 def draw_detection_panel(
     axis,
     boxes,
@@ -385,7 +434,9 @@ def draw_detection_panel(
             step = max(1, len(sub) // 35000)
             sub = sub[::step]
         if len(sub):
-            axis.scatter(sub[:, 0], sub[:, 1], s=0.35, c=POINT_COLOR, alpha=0.32, linewidths=0, zorder=2, rasterized=True)
+            axis.scatter(
+                sub[:, 0], sub[:, 1], s=0.35, c=POINT_COLOR, alpha=0.32, linewidths=0, zorder=2, rasterized=True
+            )
 
     boxes, labels_np, scores_np = _filter_boxes_in_roi(boxes, labels, scores, bounds_xy)
     if boxes is None or len(boxes) == 0:
@@ -485,6 +536,10 @@ def draw_map_panel(
         )
         return 0, {}
 
+    return _draw_map_lines(axis, vectors, map_classes, show_vertices)
+
+
+def _draw_map_lines(axis, vectors, map_classes, show_vertices):
     pts = _to_numpy(vectors.points)
     labels = _to_numpy(vectors.labels).astype(int)
     scores = _to_numpy(vectors.get("scores")) if hasattr(vectors, "get") else None
@@ -507,7 +562,8 @@ def draw_map_panel(
             name = map_classes[cls_id]
             counts[name] = counts.get(name, 0) + 1
 
-    axis.add_collection(LineCollection(pts, colors=line_colors, linewidths=1.55, zorder=4))
+    # In the combined view keep the lines behind box outlines and omit sampled vertices.
+    axis.add_collection(LineCollection(pts, colors=line_colors, linewidths=1.55 if show_vertices else 1.2, zorder=3))
     if show_vertices and len(pts):
         flat_xy = pts.reshape(-1, 2)
         vertex_colors = np.repeat(np.asarray(line_colors), pts.shape[1], axis=0)
@@ -562,15 +618,7 @@ def render_detection_bev(
     axes = figure.subplots(2, 1, sharex=True, sharey=True)
     figure.subplots_adjust(left=0.065, right=0.98, top=0.885, bottom=0.125, hspace=0.18)
 
-    scores_np = _to_numpy(pred_scores)
-    if pred_boxes is not None and scores_np is not None:
-        keep = scores_np >= score_thr
-        keep_t = torch.from_numpy(keep).to(pred_boxes.tensor.device)
-        sel_boxes = pred_boxes[keep_t]
-        sel_labels = _to_numpy(pred_labels)[keep] if pred_labels is not None else None
-        sel_scores = scores_np[keep]
-    else:
-        sel_boxes, sel_labels, sel_scores = pred_boxes, pred_labels, scores_np
+    sel_boxes, sel_labels, sel_scores = _select_boxes(pred_boxes, pred_labels, pred_scores, score_thr)
 
     n_gt, gt_counts = draw_detection_panel(
         axes[0],
@@ -680,9 +728,7 @@ def render_vector_map_bev(
     axes = figure.subplots(2, 1, sharex=True, sharey=True)
     figure.subplots_adjust(left=0.065, right=0.98, top=0.885, bottom=0.115, hspace=0.18)
 
-    selected = pred_vectors
-    if pred_vectors is not None and hasattr(pred_vectors, "scores"):
-        selected = pred_vectors[pred_vectors.scores >= score_thr]
+    selected = _select_vectors(pred_vectors, score_thr)
 
     n_gt, gt_counts = draw_map_panel(
         axes[0], gt_vectors, bounds_xy=bounds_xy, map_classes=map_classes, occ_roi_xy=occ_roi_xy
@@ -754,7 +800,11 @@ def render_occupancy_bev(
     pred = _to_numpy(occ_pred)
     if gt.shape != pred.shape:
         raise ValueError(f"Mismatched occupancy shapes: GT {gt.shape} vs Pred {pred.shape}.")
-    inferred_classes = len(class_groups) if class_groups is not None else (num_classes or int(max(gt[gt != 255].max(initial=0), pred.max(initial=0)) + 1))
+    inferred_classes = (
+        len(class_groups)
+        if class_groups is not None
+        else (num_classes or int(max(gt[gt != 255].max(initial=0), pred.max(initial=0)) + 1))
+    )
     occ_names, occ_colors, resolved_free = resolve_occ_palette(
         class_groups, num_classes=inferred_classes, free_class=free_class
     )
@@ -863,7 +913,9 @@ def render_occupancy_bev(
 
     nx, ny, nz = gt.shape
     voxel_dx = (xmax - xmin) / max(nx, 1)
-    figure.text(0.058, 0.942, "3D Semantic Occupancy · BEV & Corridor Profile", fontsize=17, weight="bold", color=_TITLE_COLOR)
+    figure.text(
+        0.058, 0.942, "3D Semantic Occupancy · BEV & Corridor Profile", fontsize=17, weight="bold", color=_TITLE_COLOR
+    )
     subtitle = (
         f"Grid {nx}×{ny}×{nz} ({voxel_dx:.2g} m) · "
         f"X [{xmin:g}, {xmax:g}) m × Y [{ymin:g}, {ymax:g}) m × Z [{zmin:g}, {zmax:g}) m"
@@ -873,7 +925,9 @@ def render_occupancy_bev(
     figure.text(0.058, 0.908, subtitle, fontsize=9.5, color=_SUBTITLE_COLOR)
 
     present_occ = np.unique(np.concatenate((gt_top.ravel(), pred_top.ravel(), gt_xz.ravel(), pred_xz.ravel())))
-    occ_handles = [Patch(facecolor=occ_colors[i], edgecolor="#CBD5E1", linewidth=0.6, label=occ_names[i]) for i in present_occ]
+    occ_handles = [
+        Patch(facecolor=occ_colors[i], edgecolor="#CBD5E1", linewidth=0.6, label=occ_names[i]) for i in present_occ
+    ]
     err_handles = [
         Patch(facecolor=ERROR_COLORS[i], edgecolor="#CBD5E1", linewidth=0.6, label=ERROR_NAMES[i])
         for i in (1, 2, 3, 4, 5)
@@ -912,163 +966,74 @@ def render_multitask_bev(
     header_meta="",
     output_path=None,
 ):
-    """Render an aligned 2 x K overview of all enabled task heads, each keeping its native physical ROI."""
-    columns = []
-    if detection is not None:
-        columns.append(("det", detection))
-    if vector_map is not None:
-        columns.append(("map", vector_map))
-    if occupancy is not None:
-        columns.append(("occ", occupancy))
-    if not columns:
-        raise ValueError("At least one task head output is required to render a BEV overview.")
-
-    ncols = len(columns)
-    figure = Figure(figsize=(5.4 * ncols + 1.2, 8.2), dpi=145, facecolor=_BG_COLOR)
-    # Use sharex='col', sharey='col' so each task keeps its own native metric bounds!
-    axes = figure.subplots(2, ncols, sharex="col", sharey="col", squeeze=False)
-    figure.subplots_adjust(left=0.06, right=0.98, top=0.84, bottom=0.17, wspace=0.18, hspace=0.24)
-
+    """Compare detections and map lines in one ego frame. OCC only marks its coverage."""
     occ_roi_xy = None
     if occupancy is not None:
-        gr = occupancy["grid_range"]
-        occ_roi_xy = (float(gr[0]), float(gr[1]), float(gr[3]), float(gr[4]))
+        x0, y0, _, x1, y1, _ = map(float, occupancy["grid_range"])
+        occ_roi_xy = (x0, y0, x1, y1)
 
-    det_handles = []
-    map_handles = []
-    occ_handles = []
+    # The offline renderer can request a single output file for a single task.
+    options = dict(header_meta=header_meta, output_path=output_path)
+    if detection is None and vector_map is None:
+        if occupancy is None:
+            raise ValueError("At least one task head output is required to render a BEV overview.")
+        return render_occupancy_bev(**occupancy, **options)
+    if vector_map is None:
+        return render_detection_bev(**detection, points=points, score_thr=score_thr, occ_roi_xy=occ_roi_xy, **options)
+    if detection is None:
+        return render_vector_map_bev(**vector_map, score_thr=score_thr, occ_roi_xy=occ_roi_xy, **options)
 
-    for col, (kind, payload) in enumerate(columns):
-        ax_top, ax_bot = axes[0, col], axes[1, col]
-        if kind == "det":
-            bounds_xy = payload["bounds_xy"]
-            class_names = payload.get("class_names", DETECTION_CLASSES)
-            pred_boxes = payload["pred_boxes"]
-            pred_labels = payload.get("pred_labels")
-            scores_np = _to_numpy(payload.get("pred_scores"))
-            if pred_boxes is not None and scores_np is not None:
-                keep = scores_np >= score_thr
-                pred_boxes = pred_boxes[torch.from_numpy(keep).to(pred_boxes.tensor.device)]
-                pred_labels = _to_numpy(pred_labels)[keep] if pred_labels is not None else None
-                scores_np = scores_np[keep]
-            n_gt, gt_c = draw_detection_panel(
-                ax_top,
-                payload["gt_boxes"],
-                labels=payload.get("gt_labels"),
-                points=points,
-                bounds_xy=bounds_xy,
-                class_names=class_names,
-                occ_roi_xy=occ_roi_xy,
-            )
-            n_pr, pr_c = draw_detection_panel(
-                ax_bot,
-                pred_boxes,
-                labels=pred_labels,
-                scores=scores_np,
-                points=points,
-                bounds_xy=bounds_xy,
-                class_names=class_names,
-                occ_roi_xy=occ_roi_xy,
-            )
-            ax_top.set_title(f"3D Detection · GT ({n_gt})", loc="left", fontsize=11, weight="bold", color=_TITLE_COLOR, pad=7)
-            ax_bot.set_title(
-                f"3D Detection · Pred ≥{score_thr:g} ({n_pr})", loc="left", fontsize=11, weight="bold", color=_TITLE_COLOR, pad=7
-            )
-            present = set(gt_c) | set(pr_c)
-            det_handles = [
-                Patch(
-                    facecolor=_hex_to_rgba(DETECTION_COLORS[i % len(DETECTION_COLORS)], 0.4),
-                    edgecolor=DETECTION_COLORS[i % len(DETECTION_COLORS)],
-                    label=name.replace("_", " "),
-                )
-                for i, name in enumerate(class_names)
-                if name in present
-            ][:5]
-        elif kind == "map":
-            bounds_xy = payload["bounds_xy"]
-            map_classes = payload.get("map_classes", MAP_CLASSES)
-            pred_vec = payload["pred_vectors"]
-            if pred_vec is not None and hasattr(pred_vec, "scores"):
-                pred_vec = pred_vec[pred_vec.scores >= score_thr]
-            n_gt, _ = draw_map_panel(
-                ax_top, payload["gt_vectors"], bounds_xy=bounds_xy, map_classes=map_classes, occ_roi_xy=occ_roi_xy
-            )
-            n_pr, _ = draw_map_panel(
-                ax_bot, pred_vec, bounds_xy=bounds_xy, map_classes=map_classes, occ_roi_xy=occ_roi_xy
-            )
-            ax_top.set_title(f"Vector Map · GT ({n_gt})", loc="left", fontsize=11, weight="bold", color=_TITLE_COLOR, pad=7)
-            ax_bot.set_title(
-                f"Vector Map · Pred ≥{score_thr:g} ({n_pr})", loc="left", fontsize=11, weight="bold", color=_TITLE_COLOR, pad=7
-            )
-            map_handles = [
-                Line2D([], [], color=c, linewidth=1.8, label=n.replace("_", " "))
-                for c, n in zip(MAP_COLORS, map_classes)
-            ]
-        elif kind == "occ":
-            gt = _to_numpy(payload["occ_gt"])
-            pred = _to_numpy(payload["occ_pred"])
-            gr = tuple(map(float, payload["grid_range"]))
-            bounds_xy = (gr[0], gr[1], gr[3], gr[4])
-            class_groups = payload.get("class_groups")
-            inferred = len(class_groups) if class_groups is not None else (payload.get("num_classes") or 18)
-            occ_names, occ_colors, resolved_free = resolve_occ_palette(
-                class_groups, num_classes=inferred, free_class=payload.get("free_class", 0)
-            )
-            unobserved_id = len(occ_names) - 1
-            valid = gt != 255
-            gt_top = top_occupancy(gt, valid, unobserved_id, free_class=resolved_free)
-            pr_top = top_occupancy(pred, valid, unobserved_id, free_class=resolved_free)
-            stats = occupancy_frame_stats(gt, pred, num_classes=unobserved_id, free_class=resolved_free)
-            cmap = ListedColormap(occ_colors)
-            for axis, surf in ((ax_top, gt_top), (ax_bot, pr_top)):
-                axis.imshow(
-                    surf.T,
-                    extent=(bounds_xy[0], bounds_xy[2], bounds_xy[1], bounds_xy[3]),
-                    origin="lower",
-                    interpolation="nearest",
-                    cmap=cmap,
-                    vmin=-0.5,
-                    vmax=len(occ_colors) - 0.5,
-                )
-                _style_bev_axis(axis, bounds_xy, grid=False)
-                _draw_ego_and_guides(axis, bounds_xy, show_rings=False)
-            fg_str = f" · FG-IoU {stats['fg_iou'] * 100:.1f}%" if np.isfinite(stats["fg_iou"]) else ""
-            ax_top.set_title("Semantic OCC · GT Top View", loc="left", fontsize=11, weight="bold", color=_TITLE_COLOR, pad=7)
-            ax_bot.set_title(
-                f"Semantic OCC · Pred Top View{fg_str}", loc="left", fontsize=11, weight="bold", color=_TITLE_COLOR, pad=7
-            )
-            present = np.unique(np.concatenate((gt_top.ravel(), pr_top.ravel())))
-            occ_handles = [
-                Patch(facecolor=occ_colors[i], edgecolor="#CBD5E1", linewidth=0.5, label=occ_names[i]) for i in present
-            ][:8]
-        ax_bot.set_xlabel("Forward x (m)", fontsize=9, color=_TITLE_COLOR)
-
-    axes[0, 0].set_ylabel("Ground Truth\nLeft y (m)", fontsize=9.5, color=_TITLE_COLOR)
-    axes[1, 0].set_ylabel("Prediction\nLeft y (m)", fontsize=9.5, color=_TITLE_COLOR)
-
-    figure.text(0.06, 0.935, "Multi-Task BEV Prediction Overview", fontsize=18, weight="bold", color=_TITLE_COLOR)
-    subtitle = f"Native task ROIs preserved · score threshold ≥ {score_thr:g}"
+    det_bounds = detection["bounds_xy"]
+    map_bounds = vector_map["bounds_xy"]
+    bounds = (
+        min(det_bounds[0], map_bounds[0]),
+        min(det_bounds[1], map_bounds[1]),
+        max(det_bounds[2], map_bounds[2]),
+        max(det_bounds[3], map_bounds[3]),
+    )
+    layers = comparison_layers(detection, vector_map, score_thr)
+    figure = Figure(figsize=(12.0, 12.0), dpi=145, facecolor=_BG_COLOR)
+    axes = figure.subplots(2, 1, sharex=True, sharey=True)
+    figure.subplots_adjust(left=0.07, right=0.97, top=0.89, bottom=0.13, hspace=0.15)
+    for axis, label, (boxes, labels, scores, vectors) in zip(axes, ("Ground truth", "Prediction"), layers):
+        if tuple(det_bounds) != bounds:
+            boxes, labels, scores = _filter_boxes_in_roi(boxes, labels, scores, det_bounds)
+        count, _ = draw_detection_panel(
+            axis,
+            boxes,
+            labels=labels,
+            scores=scores,
+            points=points,
+            bounds_xy=bounds,
+            class_names=detection.get("class_names", DETECTION_CLASSES),
+            occ_roi_xy=occ_roi_xy,
+        )
+        n_lines = len(vectors) if vectors is not None else 0
+        if n_lines:
+            _draw_map_lines(axis, vectors, vector_map.get("map_classes", MAP_CLASSES), show_vertices=False)
+        axis.set_title(label, loc="left", fontsize=11, weight="bold", color=_TITLE_COLOR, pad=7)
+        axis.set_title(f"{count} boxes · {n_lines} polylines", loc="right", fontsize=9.5, color=_SUBTITLE_COLOR, pad=7)
+        axis.set_ylabel("Left y (m)", fontsize=9.5, color=_TITLE_COLOR)
+    axes[1].set_xlabel("Forward x (m)", fontsize=9.5, color=_TITLE_COLOR)
+    figure.text(
+        0.07, 0.955, "Bird’s-eye view · 3D detection + vector map", fontsize=17, weight="bold", color=_TITLE_COLOR
+    )
+    subtitle = f"Prediction score ≥ {score_thr:g}"
     if header_meta:
         subtitle = f"{header_meta} · {subtitle}"
-    figure.text(0.06, 0.896, subtitle, fontsize=9.5, color=_SUBTITLE_COLOR)
-
-    top_handles = [*det_handles, *map_handles]
-    if top_handles:
+    figure.text(0.07, 0.925, subtitle, fontsize=9.5, color=_SUBTITLE_COLOR)
+    handles = _scene_legend(detection, vector_map, layers)
+    if points is not None and len(points):
+        handles.append(Line2D([], [], marker=".", linestyle="none", color=POINT_COLOR, label="LiDAR"))
+    if occ_roi_xy is not None and occ_roi_xy != bounds:
+        handles.append(Line2D([], [], linestyle="--", color="#7F92AA", linewidth=1.0, label="OCC extent"))
+    if handles:
         figure.legend(
-            handles=top_handles,
+            handles=handles,
             loc="lower center",
-            bbox_to_anchor=(0.52, 0.082 if occ_handles else 0.03),
-            ncol=min(8, len(top_handles)),
+            bbox_to_anchor=(0.52, 0.02),
+            ncol=min(6, len(handles)),
             frameon=False,
-            fontsize=8.2,
-        )
-    if occ_handles:
-        figure.legend(
-            handles=occ_handles,
-            loc="lower center",
-            bbox_to_anchor=(0.52, 0.018),
-            ncol=min(8, len(occ_handles)),
-            frameon=False,
-            fontsize=8,
+            fontsize=8.5,
         )
     return _save_or_encode(figure, output_path)

@@ -6,14 +6,14 @@ import copy
 import fcntl
 import hashlib
 import os
-from contextlib import ExitStack
+from contextlib import nullcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import numpy as np
 import torch
-from mmengine.dataset import pseudo_collate
-from mmengine.dist import get_dist_info, is_main_process
+from mmengine.dist import all_gather_object, broadcast_object_list, get_dist_info, is_main_process
+from mmengine.fileio import get, join_path
 from mmengine.hooks import Hook
 from mmengine.registry import TRANSFORMS
 
@@ -31,7 +31,7 @@ from drivelab.visualization.bev_vis import (
 from drivelab.visualization.vis_3d_cam import (
     extract_multiview_images,
     render_camera_projections,
-    write_multitask_glb,
+    write_preview_scenes,
 )
 
 
@@ -68,18 +68,72 @@ def _extract_sample_points(data_batch, index_in_batch):
 
 
 def _detach_sample_to_cpu(sample):
-    return sample.cpu() if hasattr(sample, "cpu") else copy.deepcopy(sample)
+    # BaseDataElement.cpu() skips non-tensor fields such as LiDARInstance3DBoxes.
+    return sample.to("cpu") if hasattr(sample, "to") else copy.deepcopy(sample)
+
+
+def _load_preview_points(dataset, sample):
+    """Load a nuScenes keyframe for the viewer only, in the same frame as the results."""
+    info = dataset.get_data_info(int(sample.get("sample_idx"))) if hasattr(dataset, "get_data_info") else {}
+    if sample.get("token") and info.get("token") and sample.token != info["token"]:
+        raise ValueError("LiDAR keyframe and preview tokens differ")
+    lidar = info.get("lidar_points") or sample.get("lidar_points") or {}
+    path = info.get("lidar_path") or sample.get("lidar_path")
+    if not path:
+        # Camera-only MMDetection3D datasets leave the raw basename in lidar_points.
+        path = lidar.get("lidar_path")
+        if not path:
+            return None
+        path = join_path(getattr(dataset, "data_prefix", {}).get("pts", ""), path)
+    width = int(lidar.get("num_pts_feats", 5))
+    if width < 3:
+        raise ValueError(f"Invalid LiDAR feature count {width}")
+    raw = get(path, backend_args=getattr(dataset, "backend_args", None))
+    xyz = np.frombuffer(raw, dtype="<f4").reshape(-1, width)[:, :3]
+    meta = sample.metainfo
+    pose = np.eye(4)
+    if meta.get("bev_frame") == "ego" or "bev2ego" in meta:
+        lidar2ego = keyframe_lidar2ego(meta if "lidar2ego" in meta else info)
+        pose = np.linalg.solve(meta.get("bev2ego", np.eye(4)), lidar2ego)
+    pose = (np.asarray(meta.get("lidar_aug_matrix", np.eye(4))) @ pose).astype(np.float32)
+    return xyz @ pose[:3, :3].T + pose[:3, 3]
+
+
+def _gather_previews(captured):
+    """Send one copy of each selected validation output to rank zero."""
+    rank, world_size = get_dist_info()
+    if world_size == 1:
+        return
+
+    # Only exchange indices collectively. A full camera/point-cloud batch can
+    # be large, and distributed samplers may pad with duplicate samples.
+    owners = {}
+    for source, indices in enumerate(all_gather_object(tuple(captured))):
+        for index in indices:
+            owners.setdefault(index, source)
+    for index, source in owners.items():
+        if source == 0:
+            continue
+        if rank == source:
+            torch.distributed.send_object_list([captured.pop(index)], dst=0)
+        elif rank == 0:
+            item = [None]
+            torch.distributed.recv_object_list(item, src=source)
+            captured[index] = item[0]
 
 
 class TrackioHook(Hook):
-    """Stream training/validation scalars and per-task BEV GT-vs-Pred comparisons to Trackio."""
+    """Log scalars and fixed validation samples using the current validation pass.
+
+    By default, preview_count samples span the validation dataset. Explicit
+    preview_indices override the count and determine the display order.
+    """
 
     priority = "VERY_LOW"
     default_project = "drivelab"
     default_occ_classes = 18
     default_free_class = 17
     show_lidar = False
-    history_attribute = None
 
     def __init__(
         self,
@@ -95,12 +149,14 @@ class TrackioHook(Hook):
         vis_camera_proj=True,
         vis_3d=True,
         vis_interval=1,
-        preview_indices=(0,),
+        preview_indices=None,
         score_thr=0.25,
         save_previews=True,
         log_val_only=False,
         strict=False,
         plot_order=DEFAULT_PLOT_ORDER,
+        preview_count=10,
+        vis_det_map_3d=True,
     ):
         self.enable = enable
         self.project = self.default_project if project is None else project
@@ -113,10 +169,14 @@ class TrackioHook(Hook):
         self.vis_bev = vis_bev
         self.vis_camera_proj = vis_camera_proj
         self.vis_3d = vis_3d
+        self.vis_det_map_3d = vis_det_map_3d
         self.vis_interval = max(1, int(vis_interval))
+        self.preview_count = int(preview_count)
+        if self.preview_count < 0:
+            raise ValueError("preview_count must be non-negative.")
         if isinstance(preview_indices, int):
             preview_indices = (preview_indices,)
-        self.preview_indices = tuple(int(i) for i in preview_indices)
+        self.preview_indices = None if preview_indices is None else tuple(dict.fromkeys(map(int, preview_indices)))
         self.score_thr = float(score_thr)
         self.save_previews = save_previews
         self.log_val_only = log_val_only
@@ -127,9 +187,8 @@ class TrackioHook(Hook):
         self._run = None
         self._lock_handle = None
         self._val_epochs_seen = 0
-        self._capturing_val = False
+        self._val_indices = ()
         self._captured_val = {}
-        self._fallback_val_sample = None
 
     def _resolve_store_dir(self, runner) -> Path:
         if self.store_dir is not None:
@@ -187,7 +246,9 @@ class TrackioHook(Hook):
             lock_file.close()
             if self.strict:
                 raise
-            runner.logger.warning("Trackio run %s/%s is already locked by another process; skipping.", self.project, name)
+            runner.logger.warning(
+                "Trackio run %s/%s is already locked by another process; skipping.", self.project, name
+            )
             return
 
         model = _unwrap_model(runner.model)
@@ -277,36 +338,58 @@ class TrackioHook(Hook):
         if metrics:
             self._run.log(metrics, step=runner.iter + 1)
 
+    def _select_val_indices(self, runner):
+        if self.vis_camera_proj and not (self.vis_bev or self.vis_3d):
+            model = _unwrap_model(runner.model)
+            if all(getattr(model, name, None) is None for name in ("bbox_head", "map_head")):
+                return ()
+        if self.preview_indices is not None:
+            return self.preview_indices
+        if not self.preview_count:
+            return ()
+        size = len(runner.val_dataloader.dataset)
+        return tuple(np.linspace(0, size - 1, min(size, self.preview_count), dtype=int).tolist())
+
     def before_val_epoch(self, runner) -> None:
-        self._captured_val = {}
-        self._fallback_val_sample = None
-        self._capturing_val = (
-            self._run is not None
-            and is_main_process()
+        self._captured_val.clear()
+        # Only the main process owns a Trackio session. Share its decision even
+        # when the run could not start so all ranks enter the same collectives.
+        selection = [()]
+        if (
+            self.enable
+            and self._run is not None
             and self.vis_validation
-            and bool(self.preview_indices)
-            and (self._val_epochs_seen % self.vis_interval == 0)
-        )
+            and (self.vis_bev or self.vis_camera_proj or self.vis_3d)
+            and self._val_epochs_seen % self.vis_interval == 0
+        ):
+            selection[0] = self._select_val_indices(runner)
+        broadcast_object_list(selection)
+        self._val_indices = selection[0]
 
     def after_val_iter(self, runner, batch_idx: int, data_batch=None, outputs=None) -> None:
-        if not self._capturing_val or not outputs:
+        if not self._val_indices or not outputs:
             return
-        wanted = set(self.preview_indices)
+        capture_points = (self.show_lidar and (self.vis_bev or self.vis_3d)) or (self.vis_3d and self.vis_det_map_3d)
         for idx, sample in enumerate(outputs):
             sample_idx = sample.get("sample_idx")
-            if self._fallback_val_sample is None:
-                self._fallback_val_sample = (
-                    sample_idx if sample_idx is not None else 0,
-                    _detach_sample_to_cpu(sample),
-                    _extract_sample_points(data_batch, idx) if self.show_lidar else None,
-                    extract_multiview_images(data_batch, idx),
-                )
-            if sample_idx in wanted and sample_idx not in self._captured_val:
+            if sample_idx is None:
+                continue
+            try:
+                sample_idx = int(sample_idx)
+                if sample_idx not in self._val_indices or sample_idx in self._captured_val:
+                    continue
+                has_scene = hasattr(sample, "pred_instances_3d") or hasattr(sample, "pred_map_vectors")
                 self._captured_val[sample_idx] = (
                     _detach_sample_to_cpu(sample),
-                    _extract_sample_points(data_batch, idx) if self.show_lidar else None,
-                    extract_multiview_images(data_batch, idx),
+                    _extract_sample_points(data_batch, idx) if has_scene and capture_points else None,
+                    extract_multiview_images(data_batch, idx)
+                    if has_scene and (self.vis_camera_proj or self.vis_3d)
+                    else None,
                 )
+            except Exception as exc:
+                if self.strict:
+                    raise
+                runner.logger.warning("TrackioHook could not capture sample %s: %s", sample_idx, exc)
 
     def _validation_step(self, runner) -> int:
         if isinstance(runner._train_loop, dict) or runner._train_loop is None:
@@ -335,34 +418,6 @@ class TrackioHook(Hook):
         names, _, _ = resolve_occ_palette(class_groups, num_classes=num_classes, free_class=free_class)
         return names[:-1]  # Exclude trailing 'Unobserved'
 
-    def _fetch_missing_preview(self, runner, sample_idx: int):
-        dataset = _unwrap_dataset(runner.val_dataloader.dataset)
-        if not 0 <= sample_idx < len(dataset):
-            return None
-        frame = dataset[sample_idx]
-        if frame is None:
-            return None
-        frame_batch = {"inputs": frame.get("inputs", {})}
-        points = _extract_sample_points(frame_batch, 0) if self.show_lidar else None
-        images_rgb = extract_multiview_images(frame_batch, 0)
-        model = _unwrap_model(runner.model)
-        was_training = model.training
-        # Rendering a missing frame must not advance the streaming validation state.
-        state_key = self.history_attribute
-        preserve = state_key is not None and hasattr(model, state_key)
-        if preserve:
-            previous = getattr(model, state_key)
-        try:
-            model.eval()
-            with torch.inference_mode():
-                pred = model.test_step(pseudo_collate([frame]))[0]
-        finally:
-            if was_training:
-                model.train()
-            if preserve:
-                setattr(model, state_key, previous)
-        return _detach_sample_to_cpu(pred), points, images_rgb
-
     def _resolve_det_bounds_and_classes(self, runner, model):
         head = model.bbox_head
         bounds = getattr(head, "bounds", None)
@@ -378,7 +433,7 @@ class TrackioHook(Hook):
 
     def _resolve_det_gt(self, runner, sample):
         gt_inst = getattr(sample, "gt_instances_3d", None)
-        if gt_inst is not None and hasattr(gt_inst, "bboxes_3d") and len(gt_inst.bboxes_3d) >= 0:
+        if gt_inst is not None and hasattr(gt_inst, "bboxes_3d"):
             labels = getattr(gt_inst, "labels_3d", None)
             return gt_inst.bboxes_3d, labels
         eval_ann = sample.get("eval_ann_info")
@@ -435,9 +490,13 @@ class TrackioHook(Hook):
         if grid_range is None:
             grid_range = getattr(model.occ_head, "grid_range", (-10.2, -10.2, -2.0, 30.0, 10.2, 4.4))
         class_groups = getattr(loader, "class_groups", None)
-        num_classes = getattr(occ_metric, "num_classes", getattr(model.occ_head, "num_classes", self.default_occ_classes))
+        num_classes = getattr(
+            occ_metric, "num_classes", getattr(model.occ_head, "num_classes", self.default_occ_classes)
+        )
         free_class = getattr(
-            occ_metric, "free_class", getattr(model.occ_head, "free_class", 0 if class_groups is not None else self.default_free_class)
+            occ_metric,
+            "free_class",
+            getattr(model.occ_head, "free_class", 0 if class_groups is not None else self.default_free_class),
         )
         return dict(
             occ_gt=gt,
@@ -451,257 +510,223 @@ class TrackioHook(Hook):
     def occupancy_caption(self, model, sample):
         return ""
 
-    def _render_and_log_visuals(self, runner, step: int, map_metric, occ_metric):
+    def _render_preview(self, runner, capture, map_metric, occ_metric, preview_root, suffix, stage_label):
         model = _unwrap_model(runner.model)
         has_det = getattr(model, "bbox_head", None) is not None
         has_map = getattr(model, "map_head", None) is not None
-        has_occ = getattr(model, "occ_head", None) is not None
+        has_occ = (self.vis_bev or self.vis_3d) and getattr(model, "occ_head", None) is not None
         if not (has_det or has_map or has_occ):
-            return
+            return {}
 
-        is_standalone_val = isinstance(runner._train_loop, dict) or runner._train_loop is None
-        stage_label = "Val" if is_standalone_val else f"Epoch {runner.epoch} (iter {step})"
-        stage_slug = "val" if is_standalone_val else f"epoch_{runner.epoch}_iter_{step}"
-        preview_root = Path(runner.work_dir) / "trackio_previews" / stage_slug if self.save_previews else None
-
-        entries = []
-        for idx in self.preview_indices:
-            item = self._captured_val.get(idx)
-            if item is None:
-                try:
-                    item = self._fetch_missing_preview(runner, idx)
-                except Exception as exc:
-                    runner.logger.warning("Could not fetch preview sample %d: %s", idx, exc)
-            if item is not None:
-                entries.append((idx, *item))
-        if not entries and self._fallback_val_sample is not None:
-            entries.append(self._fallback_val_sample)
-
+        sample, points, images_rgb = capture
+        sample_idx = sample.get("sample_idx")
         media_to_log = {}
-        with ExitStack() as stack:
-            glb_dir = preview_root
-            if glb_dir is None and self.vis_3d:
-                glb_dir = Path(stack.enter_context(TemporaryDirectory(prefix="drivetasklab-trackio-3d-")))
+        token = str(sample.get("token", f"idx{sample_idx}"))[:8]
+        header_meta = f"{stage_label} · sample #{sample_idx} ({token})"
 
-            for pos, (sample_idx, sample, points, images_rgb) in enumerate(entries):
+        occ_payload = self._resolve_occ_payload(runner, model, occ_metric, sample) if has_occ else None
+        occ_roi_xy = None
+        if occ_payload is not None:
+            gr = occ_payload["grid_range"]
+            occ_roi_xy = (float(gr[0]), float(gr[1]), float(gr[3]), float(gr[4]))
+
+        det_payload = None
+        if has_det and hasattr(sample, "pred_instances_3d"):
+            det_bounds, class_names = self._resolve_det_bounds_and_classes(runner, model)
+            gt_boxes, gt_labels = self._resolve_det_gt(runner, sample)
+            pred_inst = sample.pred_instances_3d
+            det_payload = dict(
+                gt_boxes=gt_boxes,
+                gt_labels=gt_labels,
+                pred_boxes=pred_inst.bboxes_3d,
+                pred_labels=getattr(pred_inst, "labels_3d", None),
+                pred_scores=getattr(pred_inst, "scores_3d", None),
+                bounds_xy=det_bounds,
+                class_names=class_names,
+            )
+            if self.vis_bev:
+                out_path = preview_root / f"detection_bev{suffix}.png"
+                img = render_detection_bev(
+                    **det_payload,
+                    points=points,
+                    score_thr=self.score_thr,
+                    occ_roi_xy=occ_roi_xy,
+                    header_meta=header_meta,
+                    output_path=out_path,
+                )
+                media_to_log[f"visuals/detection_bev{suffix}"] = self._trackio.Image(
+                    img, caption=f"{header_meta} · 3D Detection"
+                )
+
+        map_payload = None
+        if has_map and hasattr(sample, "pred_map_vectors"):
+            map_bounds, gt_vectors = self._resolve_map_bounds_and_gt(runner, model, map_metric, sample)
+            map_payload = dict(
+                gt_vectors=gt_vectors,
+                pred_vectors=sample.pred_map_vectors,
+                bounds_xy=map_bounds,
+                map_classes=MAP_CLASSES,
+            )
+            if self.vis_bev:
+                out_path = preview_root / f"vector_map_bev{suffix}.png"
+                img = render_vector_map_bev(
+                    **map_payload,
+                    score_thr=self.score_thr,
+                    occ_roi_xy=occ_roi_xy,
+                    header_meta=header_meta,
+                    output_path=out_path,
+                )
+                media_to_log[f"visuals/vector_map_bev{suffix}"] = self._trackio.Image(
+                    img, caption=f"{header_meta} · Vector Map"
+                )
+
+        if self.vis_bev and occ_payload is not None:
+            out_path = preview_root / f"occupancy_bev{suffix}.png"
+            img = render_occupancy_bev(
+                **occ_payload,
+                active_blocks_info=self.occupancy_caption(model, sample),
+                header_meta=header_meta,
+                output_path=out_path,
+            )
+            media_to_log[f"visuals/occupancy_bev{suffix}"] = self._trackio.Image(
+                img, caption=f"{header_meta} · Semantic Occupancy"
+            )
+
+        if self.vis_bev and det_payload is not None and map_payload is not None:
+            out_path = preview_root / f"multitask_bev{suffix}.png"
+            img = render_multitask_bev(
+                detection=det_payload,
+                vector_map=map_payload,
+                occupancy=occ_payload,
+                points=points,
+                score_thr=self.score_thr,
+                header_meta=header_meta,
+                output_path=out_path,
+            )
+            media_to_log[f"visuals/multitask_bev{suffix}"] = self._trackio.Image(
+                img, caption=f"{header_meta} · 3D detection + vector map"
+            )
+
+        if self.vis_camera_proj and images_rgb is not None and (det_payload is not None or map_payload is not None):
+            cam_out = preview_root / f"camera_projection{suffix}.png"
+            cam_img = render_camera_projections(
+                images_rgb=images_rgb,
+                metainfo=sample.metainfo,
+                detection=det_payload,
+                vector_map=map_payload,
+                score_thr=self.score_thr,
+                header_meta=header_meta,
+                output_path=cam_out,
+            )
+            if cam_img is not None:
+                media_to_log[f"visuals/camera_projection{suffix}"] = self._trackio.Image(
+                    cam_img, caption=f"{header_meta} · 6-Camera 3D Projection"
+                )
+
+        if self.vis_3d:
+            scene_points = points
+            if self.vis_det_map_3d and scene_points is None and (det_payload is not None or map_payload is not None):
+                try:
+                    scene_points = _load_preview_points(_unwrap_dataset(runner.val_dataloader.dataset), sample)
+                except (OSError, ValueError, KeyError, np.linalg.LinAlgError) as exc:
+                    runner.logger.warning("TrackioHook preview %s has no LiDAR cloud: %s", sample_idx, exc)
+            paths = write_preview_scenes(
+                preview_root,
+                detection=det_payload,
+                vector_map=map_payload,
+                occupancy=occ_payload,
+                points=points,
+                det_map_points=scene_points,
+                vis_det_map_3d=self.vis_det_map_3d,
+                images_rgb=images_rgb,
+                metainfo=sample.metainfo,
+                sample_token=token,
+                score_thr=self.score_thr,
+                suffix=suffix,
+                header_meta=header_meta,
+            )
+            voxels = paths.pop("occupancy_voxels", None)
+            if voxels is not None:
+                media_to_log[f"visuals/occupancy_voxels{suffix}"] = self._trackio.Image(
+                    voxels, caption=f"{header_meta} · Semantic occupancy in 3D"
+                )
+            for name, path in paths.items():
+                title = name.replace("_", " ").title()
+                if name.startswith("det_map_"):
+                    title = name.removeprefix("det_map_").replace("_", " ").title()
+                    tasks = []
+                    if det_payload is not None:
+                        tasks.append("3D detection")
+                    if map_payload is not None:
+                        tasks.append("vector map")
+                    if scene_points is not None and len(scene_points):
+                        tasks.append("LiDAR")
+                    title += " · " + " + ".join(tasks)
+                media_to_log[f"visuals/{name}_3d{suffix}"] = self._trackio.Object3D(
+                    path, caption=f"{header_meta} · {title}"
+                )
+
+        return media_to_log
+
+    def _render_and_log_visuals(self, runner, step: int, map_metric, occ_metric):
+        standalone = isinstance(runner._train_loop, dict) or runner._train_loop is None
+        stage_label = "Val" if standalone else f"Epoch {runner.epoch} (iter {step})"
+        stage_slug = "val" if standalone else f"epoch_{runner.epoch}_iter_{step}"
+        preview_root = Path(runner.work_dir) / "trackio_previews" / stage_slug
+        # Stage media on disk until Trackio copies it, even when previews are
+        # disabled, so a ten-sample log does not hold 50 decoded images in RAM.
+        directory = nullcontext(preview_root) if self.save_previews else TemporaryDirectory(prefix="drivelab-trackio-")
+        with directory as root:
+            media = {}
+            for pos, sample_idx in enumerate(self._val_indices):
+                capture = self._captured_val.pop(sample_idx, None)
+                if capture is None:
+                    runner.logger.warning("TrackioHook did not receive validation sample %d", sample_idx)
+                    continue
+                # Keep the same key for each sample even if an earlier one failed.
                 suffix = "" if pos == 0 else f"_idx{sample_idx}"
-                token = str(sample.get("token", f"idx{sample_idx}"))[:8]
-                header_meta = f"{stage_label} · sample #{sample_idx} ({token})"
-
-                occ_payload = self._resolve_occ_payload(runner, model, occ_metric, sample) if has_occ else None
-                occ_roi_xy = None
-                if occ_payload is not None:
-                    gr = occ_payload["grid_range"]
-                    occ_roi_xy = (float(gr[0]), float(gr[1]), float(gr[3]), float(gr[4]))
-
-                det_payload = None
-                if has_det and hasattr(sample, "pred_instances_3d"):
-                    det_bounds, class_names = self._resolve_det_bounds_and_classes(runner, model)
-                    gt_boxes, gt_labels = self._resolve_det_gt(runner, sample)
-                    pred_inst = sample.pred_instances_3d
-                    det_payload = dict(
-                        gt_boxes=gt_boxes,
-                        gt_labels=gt_labels,
-                        pred_boxes=pred_inst.bboxes_3d,
-                        pred_labels=getattr(pred_inst, "labels_3d", None),
-                        pred_scores=getattr(pred_inst, "scores_3d", None),
-                        bounds_xy=det_bounds,
-                        class_names=class_names,
+                try:
+                    media.update(
+                        self._render_preview(runner, capture, map_metric, occ_metric, Path(root), suffix, stage_label)
                     )
-                    if self.vis_bev:
-                        out_path = (preview_root / f"detection_bev{suffix}.png") if preview_root else None
-                        img = render_detection_bev(
-                            **det_payload,
-                            points=points,
-                            score_thr=self.score_thr,
-                            occ_roi_xy=occ_roi_xy,
-                            header_meta=header_meta,
-                            output_path=out_path,
-                        )
-                        media_to_log[f"visuals/detection_bev{suffix}"] = self._trackio.Image(
-                            img, caption=f"{header_meta} · 3D Detection"
-                        )
-
-                map_payload = None
-                if has_map and hasattr(sample, "pred_map_vectors"):
-                    map_bounds, gt_vectors = self._resolve_map_bounds_and_gt(runner, model, map_metric, sample)
-                    map_payload = dict(
-                        gt_vectors=gt_vectors,
-                        pred_vectors=sample.pred_map_vectors,
-                        bounds_xy=map_bounds,
-                        map_classes=MAP_CLASSES,
-                    )
-                    if self.vis_bev:
-                        out_path = (preview_root / f"vector_map_bev{suffix}.png") if preview_root else None
-                        img = render_vector_map_bev(
-                            **map_payload,
-                            score_thr=self.score_thr,
-                            occ_roi_xy=occ_roi_xy,
-                            header_meta=header_meta,
-                            output_path=out_path,
-                        )
-                        media_to_log[f"visuals/vector_map_bev{suffix}"] = self._trackio.Image(
-                            img, caption=f"{header_meta} · Vector Map"
-                        )
-
-                if self.vis_bev and occ_payload is not None:
-                    out_path = (preview_root / f"occupancy_bev{suffix}.png") if preview_root else None
-                    img = render_occupancy_bev(
-                        **occ_payload,
-                        active_blocks_info=self.occupancy_caption(model, sample),
-                        header_meta=header_meta,
-                        output_path=out_path,
-                    )
-                    media_to_log[f"visuals/occupancy_bev{suffix}"] = self._trackio.Image(
-                        img, caption=f"{header_meta} · Semantic Occupancy"
-                    )
-
-                active_count = sum(p is not None for p in (det_payload, map_payload, occ_payload))
-                if self.vis_bev and active_count >= 2:
-                    out_path = (preview_root / f"multitask_bev{suffix}.png") if preview_root else None
-                    img = render_multitask_bev(
-                        detection=det_payload,
-                        vector_map=map_payload,
-                        occupancy=occ_payload,
-                        points=points,
-                        score_thr=self.score_thr,
-                        header_meta=header_meta,
-                        output_path=out_path,
-                    )
-                    media_to_log[f"visuals/multitask_bev{suffix}"] = self._trackio.Image(
-                        img, caption=f"{header_meta} · Multi-Task Overview"
-                    )
-
-                if self.vis_camera_proj and images_rgb is not None:
-                    cam_out = (preview_root / f"camera_projection{suffix}.png") if preview_root else None
-                    cam_img = render_camera_projections(
-                        images_rgb=images_rgb,
-                        metainfo=sample.metainfo,
-                        detection=det_payload,
-                        vector_map=map_payload,
-                        occupancy=occ_payload,
-                        score_thr=self.score_thr,
-                        header_meta=header_meta,
-                        output_path=cam_out,
-                    )
-                    if cam_img is not None:
-                        media_to_log[f"visuals/camera_projection{suffix}"] = self._trackio.Image(
-                            cam_img, caption=f"{header_meta} · 6-Camera 3D Projection"
-                        )
-
-                if self.vis_3d and glb_dir is not None:
-                    occ_names_3d, occ_colors_3d, free_cls = None, None, 0
-                    occ_gt_arr, occ_pr_arr, occ_valid, occ_bounds = None, None, None, None
-                    if occ_payload is not None:
-                        c_groups = occ_payload.get("class_groups")
-                        n_cls = len(c_groups) if c_groups is not None else (occ_payload.get("num_classes") or self.default_occ_classes)
-                        occ_names_3d, occ_colors_3d, free_cls = resolve_occ_palette(
-                            c_groups, num_classes=n_cls, free_class=occ_payload.get("free_class", 0)
-                        )
-                        occ_gt_arr = np.asarray(
-                            occ_payload["occ_gt"].cpu() if hasattr(occ_payload["occ_gt"], "cpu") else occ_payload["occ_gt"]
-                        )
-                        occ_pr_arr = np.asarray(
-                            occ_payload["occ_pred"].cpu() if hasattr(occ_payload["occ_pred"], "cpu") else occ_payload["occ_pred"]
-                        )
-                        occ_valid = occ_gt_arr != 255
-                        occ_bounds = occ_payload["grid_range"]
-
-                    pred_boxes_3d, pred_labels_3d = None, None
-                    if det_payload is not None and det_payload["pred_boxes"] is not None:
-                        pb = det_payload["pred_boxes"]
-                        pl = det_payload["pred_labels"]
-                        ps = det_payload["pred_scores"]
-                        if ps is not None:
-                            keep = (ps.cpu().numpy() if hasattr(ps, "cpu") else np.asarray(ps)) >= self.score_thr
-                            pred_boxes_3d = pb[torch.from_numpy(keep).to(pb.tensor.device)]
-                            pred_labels_3d = (pl.cpu().numpy() if hasattr(pl, "cpu") else np.asarray(pl))[keep] if pl is not None else None
-                        else:
-                            pred_boxes_3d, pred_labels_3d = pb, pl
-
-                    pred_vec_3d = None
-                    if map_payload is not None and map_payload["pred_vectors"] is not None:
-                        pv = map_payload["pred_vectors"]
-                        pred_vec_3d = pv[pv.scores >= self.score_thr] if hasattr(pv, "scores") else pv
-
-                    gt_glb = write_multitask_glb(
-                        glb_dir / f"ground_truth{suffix}.glb",
-                        points=points,
-                        boxes=det_payload["gt_boxes"] if det_payload else None,
-                        box_labels=det_payload["gt_labels"] if det_payload else None,
-                        class_names=det_payload["class_names"] if det_payload else DETECTION_CLASSES,
-                        det_bounds_xy=det_payload["bounds_xy"] if det_payload else None,
-                        vectors=map_payload["gt_vectors"] if map_payload else None,
-                        map_bounds_xy=map_payload["bounds_xy"] if map_payload else None,
-                        occ_labels=occ_gt_arr,
-                        occ_valid=occ_valid,
-                        occ_bounds=occ_bounds,
-                        occ_colors=occ_colors_3d,
-                        occ_names=occ_names_3d,
-                        free_class=free_cls,
-                        images_rgb=images_rgb,
-                        metainfo=sample.metainfo,
-                        sample_token=token,
-                    )
-                    pr_glb = write_multitask_glb(
-                        glb_dir / f"prediction{suffix}.glb",
-                        points=points,
-                        boxes=pred_boxes_3d,
-                        box_labels=pred_labels_3d,
-                        class_names=det_payload["class_names"] if det_payload else DETECTION_CLASSES,
-                        det_bounds_xy=det_payload["bounds_xy"] if det_payload else None,
-                        vectors=pred_vec_3d,
-                        map_bounds_xy=map_payload["bounds_xy"] if map_payload else None,
-                        occ_labels=occ_pr_arr,
-                        occ_valid=occ_valid,
-                        occ_bounds=occ_bounds,
-                        occ_colors=occ_colors_3d,
-                        occ_names=occ_names_3d,
-                        free_class=free_cls,
-                        images_rgb=images_rgb,
-                        metainfo=sample.metainfo,
-                        sample_token=token,
-                    )
-                    media_to_log[f"visuals/ground_truth_3d{suffix}"] = self._trackio.Object3D(
-                        gt_glb, caption=f"{header_meta} · Ground Truth 3D + Cameras"
-                    )
-                    media_to_log[f"visuals/prediction_3d{suffix}"] = self._trackio.Object3D(
-                        pr_glb, caption=f"{header_meta} · Prediction 3D + Cameras"
-                    )
-
-            if media_to_log:
-                self._run.log(media_to_log, step=step)
+                except Exception as exc:
+                    if self.strict:
+                        raise
+                    runner.logger.warning("TrackioHook could not render sample %d: %s", sample_idx, exc)
+            if media:
+                self._run.log(media, step=step)
 
     def after_val_epoch(self, runner, metrics=None) -> None:
         self._val_epochs_seen += 1
-        if self._run is None or not is_main_process():
-            self._capturing_val = False
-            self._captured_val.clear()
-            self._fallback_val_sample = None
-            return
+        try:
+            if self._val_indices:
+                _gather_previews(self._captured_val)
+            if self._run is None or not is_main_process():
+                return
 
-        step = self._validation_step(runner)
-        map_metric, occ_metric = self._find_evaluator_metrics(runner)
-        occ_names = self._occ_class_names(runner, occ_metric) if (occ_metric or runner.cfg.get("occ_target")) else None
-
-        if metrics:
-            selected, _ = select_trackio_metrics(
-                metrics,
-                self._global_batch_size(runner),
-                detailed=self.detailed_metrics,
-                occ_class_names=occ_names,
+            step = self._validation_step(runner)
+            map_metric, occ_metric = self._find_evaluator_metrics(runner)
+            occ_names = (
+                self._occ_class_names(runner, occ_metric) if (occ_metric or runner.cfg.get("occ_target")) else None
             )
-            if selected:
-                self._run.log(selected, step=step)
 
-        if self._capturing_val:
-            try:
-                self._render_and_log_visuals(runner, step, map_metric, occ_metric)
-            except Exception as exc:
-                if self.strict:
-                    raise
-                runner.logger.warning("TrackioHook visualization skipped due to error: %s", exc)
-            finally:
-                self._capturing_val = False
-                self._captured_val.clear()
-                self._fallback_val_sample = None
+            if metrics:
+                selected, _ = select_trackio_metrics(
+                    metrics,
+                    self._global_batch_size(runner),
+                    detailed=self.detailed_metrics,
+                    occ_class_names=occ_names,
+                )
+                if selected:
+                    self._run.log(selected, step=step)
+
+            if self._val_indices:
+                try:
+                    self._render_and_log_visuals(runner, step, map_metric, occ_metric)
+                except Exception as exc:
+                    if self.strict:
+                        raise
+                    runner.logger.warning("TrackioHook could not log validation previews: %s", exc)
+        finally:
+            self._val_indices = ()
+            self._captured_val.clear()

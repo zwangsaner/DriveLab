@@ -20,7 +20,6 @@ from drivelab.visualization.bev_vis import (
     render_multitask_bev,
     render_occupancy_bev,
     render_vector_map_bev,
-    resolve_occ_palette,
     top_occupancy,
 )
 from drivelab.visualization.bev_vis import (
@@ -32,7 +31,7 @@ from drivelab.visualization.bev_vis import (
 from drivelab.visualization.vis_3d_cam import (
     extract_multiview_images,
     render_camera_projections,
-    write_multitask_glb,
+    write_preview_scenes,
 )
 from projects.bevformer_pillars.datasets.map_data import MAP_CLASSES
 from projects.bevformer_pillars.engine.task_runner import configure_task_data
@@ -86,7 +85,7 @@ def _write_bev_figures(
                 header_meta=header_meta,
                 output_path=output_target / "occupancy_bev.png",
             )
-        if sum(p is not None for p in (det_payload, map_payload, occ_payload)) >= 2:
+        if det_payload is not None and map_payload is not None:
             render_multitask_bev(
                 detection=det_payload,
                 vector_map=map_payload,
@@ -152,7 +151,6 @@ def main():
     header_meta = f"{args.label or args.checkpoint.name} · Frame {str(pred.token)[:8]}"
 
     det_payload = None
-    ground_boxes = None
     if has_det and hasattr(pred, "pred_instances_3d"):
         ann = frame["data_samples"].eval_ann_info or {}
         ground_boxes = ann.get("gt_bboxes_3d")
@@ -173,7 +171,6 @@ def main():
         )
 
     map_payload = None
-    map_gt = None
     if has_map and hasattr(pred, "pred_map_vectors"):
         map_cfg = next(
             c for c in cfg.val_evaluator if getattr(c.type, "__name__", str(c.type)).endswith("VectorMapMetric")
@@ -190,17 +187,12 @@ def main():
         )
 
     occ_payload = None
-    occ_gt = None
-    occ_names, occ_colors, free_class = OCC_NAMES, OCC_COLORS, 0
     if has_occ and hasattr(pred, "pred_occ_semantics"):
         occ_loader = TRANSFORMS.build(cfg.occ_target)
         occ_gt = occ_loader.annotations(pred.metainfo).numpy()
         class_groups = getattr(occ_loader, "class_groups", None)
         num_classes = cfg.model.occ_head.get("num_classes", 18)
         free_class = cfg.model.occ_head.get("free_class", 0 if class_groups is not None else 17)
-        occ_names, occ_colors, free_class = resolve_occ_palette(
-            class_groups, num_classes=num_classes, free_class=free_class
-        )
         grid_range = pred.get("occ_grid_range") or occ_loader.output_grid_range
         occ_payload = dict(
             occ_gt=occ_gt,
@@ -223,48 +215,28 @@ def main():
             header_meta=header_meta,
             write_per_task=True,
         )
-        if images_rgb is not None:
+        if images_rgb is not None and (det_payload is not None or map_payload is not None):
             render_camera_projections(
                 images_rgb=images_rgb,
                 metainfo=pred.metainfo,
                 detection=det_payload,
                 vector_map=map_payload,
-                occupancy=occ_payload,
                 score_thr=args.score,
                 header_meta=header_meta,
                 output_path=args.output / "camera_projection.png",
             )
-        det_keep = pred.pred_instances_3d.scores_3d >= args.score if has_det else None
-        det_pred = pred.pred_instances_3d.bboxes_3d[det_keep] if has_det else None
-        det_pred_labels = pred.pred_instances_3d.labels_3d[det_keep] if has_det else None
-        map_pred = pred.pred_map_vectors[pred.pred_map_vectors.scores >= args.score] if has_map else None
-        occ_pred = pred.pred_occ_semantics.numpy() if has_occ else None
-        valid = (occ_gt != 255) if occ_gt is not None else None
-        occ_bounds = occ_payload["grid_range"] if occ_payload is not None else None
-        layers = (
-            ("ground_truth.glb", ground_boxes, det_payload["gt_labels"] if det_payload else None, map_gt, occ_gt),
-            ("prediction.glb", det_pred, det_pred_labels, map_pred, occ_pred),
+        write_preview_scenes(
+            args.output,
+            detection=det_payload,
+            vector_map=map_payload,
+            occupancy=occ_payload,
+            points=points,
+            images_rgb=images_rgb,
+            metainfo=pred.metainfo,
+            sample_token=pred.token,
+            score_thr=args.score,
+            header_meta=header_meta,
         )
-        for filename, boxes, b_labels, lines, labels in layers:
-            write_multitask_glb(
-                args.output / filename,
-                points=points,
-                boxes=boxes,
-                box_labels=b_labels,
-                class_names=det_payload["class_names"] if det_payload else DETECTION_CLASSES,
-                det_bounds_xy=det_payload["bounds_xy"] if det_payload else None,
-                vectors=lines,
-                map_bounds_xy=map_payload["bounds_xy"] if map_payload else None,
-                occ_labels=labels,
-                occ_valid=valid,
-                occ_bounds=occ_bounds,
-                occ_colors=occ_colors,
-                occ_names=occ_names,
-                free_class=free_class,
-                images_rgb=images_rgb,
-                metainfo=pred.metainfo,
-                sample_token=pred.token,
-            )
     else:
         _write_bev_figures(
             args.output,

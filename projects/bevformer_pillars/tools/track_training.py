@@ -27,11 +27,16 @@ BEV_IMAGE_FILES = {
     "visuals/detection_bev": "detection_bev.png",
     "visuals/vector_map_bev": "vector_map_bev.png",
     "visuals/occupancy_bev": "occupancy_bev.png",
+    "visuals/occupancy_voxels": "occupancy_voxels.png",
     "visuals/multitask_bev": "multitask_bev.png",
 }
 SCENE_FILES = {
+    "visuals/det_map_ground_truth_3d": "det_map_ground_truth.glb",
+    "visuals/det_map_prediction_3d": "det_map_prediction.glb",
     "visuals/ground_truth_3d": "ground_truth.glb",
     "visuals/prediction_3d": "prediction.glb",
+    "visuals/occupancy_ground_truth_3d": "occupancy_ground_truth.glb",
+    "visuals/occupancy_prediction_3d": "occupancy_prediction.glb",
 }
 
 
@@ -57,7 +62,15 @@ def _preview(args, index):
     if not checkpoint.is_file():
         return None
     output = config.parent / "3d_previews" / name
-    if any(not (output / filename).is_file() for filename in SCENE_FILES.values()):
+    # An OCC-only checkpoint produces only the voxel pair, and conversely for detection/map.
+    has_scene = all((output / f"{name}.glb").is_file() for name in ("ground_truth", "prediction"))
+    has_voxels = all((output / f"occupancy_{name}.glb").is_file() for name in ("ground_truth", "prediction"))
+    has_cloud = all((output / f"det_map_{name}.glb").is_file() for name in ("ground_truth", "prediction"))
+    if (
+        not (has_scene or has_voxels)
+        or (has_scene and not has_cloud)
+        or ((output / "occupancy_bev.png").is_file() and not has_voxels)
+    ):
         model_python = args.model_python
         if model_python.parent != Path("."):
             model_python = model_python.absolute()

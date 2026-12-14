@@ -191,17 +191,38 @@ uv run --no-sync python -m projects.bevformer_pillars.tools.finetune_panobench \
 
 ### TrackioHook 曲线与三任务可视化
 
-所有训练配置默认启用原生 `TrackioHook`（[实现](engine/trackio_hook.py) · [3D 与相机投影](../../drivelab/visualization/vis_3d_cam.py) · [BEV 渲染](../../drivelab/visualization/bev_vis.py)），主进程直接向 `work_dirs/trackio` 写入训练总损失、分任务与辅助损失、核心及逐类别验证指标（`NDS`、`mAP`、TP 误差、三类地图 AP、各语义类占用 IoU），无需额外部署日志跟随进程。每次验证时，`TrackioHook` 直接复用验证前向输出与输入图像/点云，同时生成并记录三类可视化：
+所有训练配置默认启用 [TrackioHook](../../drivelab/engine/trackio_hook.py)。主进程记录训练总损失、分任务与辅助损失、核心及逐类别验证指标，包括 NDS、mAP、TP 误差、三类地图 AP 和各语义类占用 IoU。
 
-- **六路环视相机 3D 投影对比图**（`visuals/camera_projection`）：将真值与预测的 3D 检测框（高亮车头面与近裁剪）、矢量地图折线及近场 3D 占用外表面体素联合投影到六路环视图像上；
-- **内嵌六路相机视锥纹理的交互式 3D 场景**（`visuals/ground_truth_3d`、`visuals/prediction_3d`，`trackio.Object3D`）：在可旋转 3D 空间内同时展示六路相机视锥纹理画面、相机着色 LiDAR 点云、全域 3D 检测框、车身平面矢量地图折线及原生高度 3D 语义占用网格；
-- **分任务原生范围 2D BEV 诊断图**（`visuals/detection_bev`、`visuals/vector_map_bev`、`visuals/occupancy_bev` 四联诊断图与 `visuals/multitask_bev` 总览），所有文件同步保存至 `$work_dir/trackio_previews/`。可通过 `--cfg-options default_hooks.trackio.enable=False` 关闭，或按需覆盖 `vis_3d`、`vis_camera_proj`、`vis_bev`、`project`、`run_name`、`preview_indices`、`score_thr`。[Trackio 面板](https://huggingface.co/docs/trackio/launch)
+默认每轮验证结束后，对比验证集中按索引均匀选取的 **10 个固定样本**。不足 10 个时展示全部。多卡验证会汇总各进程的实际输出并去重，无需额外推理。更改验证频率后，预览也跟随验证。
 
-启动本地面板，或对历史实验的 `scalars.json` 进行旁路导入与 3D 场景补染：
+- **检测与建图 3D**　`visuals/det_map_ground_truth_3d` 和 `visuals/det_map_prediction_3d` 分别显示真值和预测，使用同一帧按高度着色的 LiDAR 点云、空心检测框和地图线。优先复用验证批次的点云。若缺少点云文件，仍显示检测框和地图线。
+- **独立占用体素**　[体素对照图](../../drivelab/visualization/voxel_vis.py) `visuals/occupancy_voxels` 将真值和预测左右并排，显示单帧前景 IoU、召回率和体素尺寸。蓝色箭头表示自车朝向，距离每 10 m 标注一次。黄色检测框仅保留中心在占用范围内的目标，背面三条边用虚线表示。[交互视图](../../drivelab/visualization/vis_3d_cam.py) `visuals/occupancy_ground_truth_3d` 和 `visuals/occupancy_prediction_3d` 复用原始网格的外表面与光照，忽略空闲和未观测体素。
+- **检测与在线建图**　[组合 BEV](../../drivelab/visualization/bev_vis.py) `visuals/multitask_bev` 在同一自车坐标系叠加检测框和地图线，虚线框标示占用范围。`visuals/camera_projection` 仅投影检测框和地图线，前后三路各成一组，每个视角的真值和预测上下对齐。仅启用占用任务时会跳过相机图。
+- **全景 3D**　`visuals/ground_truth_3d` 和 `visuals/prediction_3d` 展示检测框、地图线、六路相机视锥纹理和相机着色的 LiDAR 点云。体素保留在独立的近场场景中。
+- **分任务诊断**　`visuals/detection_bev` 和 `visuals/vector_map_bev` 保留各自的空间范围。`visuals/occupancy_bev` 展示语义俯视图、误差分布和高度剖面。
+
+在 Trackio 的 **Media & Tables → 3D Objects** 中点击对应的 GLB 卡片。左键拖动旋转，右键拖动平移，滚轮缩放。点击 **Reset camera** 恢复初始视角，**Fullscreen** 进入全屏。
+
+首个样本使用上述名称，其余样本追加 `_idx<验证集索引>`，方便跨轮比较。三任务全部开启时，默认每轮验证为 10 个样本生成 60 张 PNG 和 60 个 GLB，保存在 `$work_dir/trackio_previews/epoch_<epoch>_iter_<step>/`。
+
+`vis_3d` 控制体素对照图和全部 GLB。设置 `vis_det_map_3d=False` 可单独关闭检测建图点云视图及其额外读盘。`vis_camera_proj` 控制六路相机，`vis_bev` 控制组合 BEV 和分任务诊断图。各视图共用检测与地图预测阈值 `score_thr=0.25`。
+
+训练命令可追加 `--cfg-options default_hooks.trackio.preview_count=4` 调整数量，或用 `--cfg-options 'default_hooks.trackio.preview_indices=[0,100,500]'` 指定样本及顺序。显式索引优先。设置 `default_hooks.trackio.save_previews=False` 仅保留 Trackio 中的媒体，`default_hooks.trackio.vis_validation=False` 仅记录标量，`default_hooks.trackio.enable=False` 关闭 Trackio。
+
+在另一个终端启动[本地面板](https://huggingface.co/docs/trackio/launch)，打开 `http://127.0.0.1:7864`。默认存储目录为工作目录的同级 `trackio/`。自定义工作目录时，可在 `show` 前加 `--store <存储目录>`，以训练日志中的 `store` 为准。
+
+```bash
+# 通用配置
+uv run --no-sync python -m projects.bevformer_pillars.tools.track_training --project bevformer-pillars show
+
+# PanoBench 0.2 m 配置
+uv run --no-sync python -m projects.bevformer_pillars.tools.track_training --project panobench-nuscenes-02m show
+```
+
+也可以对历史实验的 `scalars.json` 进行旁路导入与 3D 场景补染。
 
 ```bash
 tracker=projects/bevformer_pillars/tools/track_training.py
-uv run --no-sync python -m projects.bevformer_pillars.tools.track_training show
 
 # 可选：离线导入历史 scalars.json 并从检查点补染分任务 2D BEV 与 3D GLB
 uv run --script "$tracker" metrics "$run_dir/$timestamp/vis_data/scalars.json" \

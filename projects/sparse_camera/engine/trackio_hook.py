@@ -10,7 +10,6 @@ class TrackioHook(BaseTrackioHook):
     default_project = "sparse-camera"
     default_occ_classes = 9
     default_free_class = 0
-    history_attribute = "_previous"
 
     def occupancy_caption(self, model, sample):
         blocks = getattr(sample, "pred_occ_blocks", None)

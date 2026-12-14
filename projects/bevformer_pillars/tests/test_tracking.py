@@ -167,6 +167,7 @@ def test_bevformer_trackio_hook_logs_detailed_metrics_and_partial_or_full_heads(
         project="bevformer-pillars-test",
         run_name="bev-unit",
         store_dir=store_dir,
+        preview_indices=0,
         interval=1,
         strict=True,
     )
@@ -231,11 +232,16 @@ def test_bevformer_trackio_hook_logs_detailed_metrics_and_partial_or_full_heads(
     )
 
     lidar_points = [torch.randn((300, 5)) * 15.0]
+    camera = np.array([[64.0, -60, 0, 0], [32.0, 0, -60, 90], [1.0, 0, 0, 0]])
+    sample.set_metainfo(dict(ego2img=np.tile(camera, (6, 1, 1)), bev_frame="ego"))
+    images = [torch.zeros((6, 3, 64, 128), dtype=torch.uint8)]
     hook.before_train(runner)
     hook.after_train_iter(runner, batch_idx=0)
     runner.iter = 50
     hook.before_val_epoch(runner)
-    hook.after_val_iter(runner, batch_idx=0, data_batch={"inputs": {"points": lidar_points}}, outputs=[sample])
+    hook.after_val_iter(
+        runner, batch_idx=0, data_batch={"inputs": {"points": lidar_points, "img": images}}, outputs=[sample]
+    )
     hook.after_val_epoch(
         runner,
         metrics={
@@ -264,5 +270,13 @@ def test_bevformer_trackio_hook_logs_detailed_metrics_and_partial_or_full_heads(
         "visuals/detection_bev",
         "visuals/vector_map_bev",
         "visuals/occupancy_bev",
+        "visuals/occupancy_voxels",
         "visuals/multitask_bev",
+        "visuals/camera_projection",
+        "visuals/ground_truth_3d",
+        "visuals/prediction_3d",
+        "visuals/det_map_ground_truth_3d",
+        "visuals/det_map_prediction_3d",
+        "visuals/occupancy_ground_truth_3d",
+        "visuals/occupancy_prediction_3d",
     }.issubset(logged_keys)

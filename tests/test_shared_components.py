@@ -1,6 +1,7 @@
 """Cross-project contracts for shared geometry, evaluation and telemetry."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -35,19 +36,28 @@ def test_shared_components_retain_project_defaults():
 
 
 @pytest.mark.parametrize("hook,key", [(CameraHook, "_previous"), (FusionHook, "_prev_frames")])
-def test_preview_restores_stream_state_even_on_failure(hook, key):
-    class Model(torch.nn.Module):
-        def test_step(self, batch):
-            setattr(self, key, None)
-            raise RuntimeError("failed preview")
-
-    model = Model()
+def test_missing_preview_does_not_rerun_or_change_stream_state(hook, key, tmp_path):
+    model = torch.nn.Module().eval()
+    model.test_step = Mock()
+    model.occ_head = object()
     previous = object()
     setattr(model, key, previous)
-    runner = SimpleNamespace(model=model, val_dataloader=SimpleNamespace(dataset=[{"inputs": {}}]))
-    with pytest.raises(RuntimeError, match="failed preview"):
-        hook()._fetch_missing_preview(runner, 0)
-    assert getattr(model, key) is previous and model.training
+    runner = SimpleNamespace(
+        model=model,
+        val_dataloader=SimpleNamespace(dataset=[{"inputs": {}}]),
+        cfg={},
+        logger=Mock(),
+        work_dir=tmp_path,
+        _train_loop=None,
+    )
+    tracker = hook(strict=True)
+    tracker._run = Mock()
+    tracker.before_val_epoch(runner)
+    tracker.after_val_epoch(runner)
+    model.test_step.assert_not_called()
+    tracker._run.log.assert_not_called()
+    runner.logger.warning.assert_called_once()
+    assert getattr(model, key) is previous and not model.training
 
 
 def test_timing_only_training_row_does_not_become_validation():

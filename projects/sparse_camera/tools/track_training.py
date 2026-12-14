@@ -23,11 +23,16 @@ BEV_IMAGE_FILES = {
     "visuals/detection_bev": "detection_bev.png",
     "visuals/vector_map_bev": "vector_map_bev.png",
     "visuals/occupancy_bev": "occupancy_bev.png",
+    "visuals/occupancy_voxels": "occupancy_voxels.png",
     "visuals/multitask_bev": "multitask_bev.png",
 }
 SCENE_FILES = {
+    "visuals/det_map_ground_truth_3d": "det_map_ground_truth.glb",
+    "visuals/det_map_prediction_3d": "det_map_prediction.glb",
     "visuals/ground_truth_3d": "ground_truth.glb",
     "visuals/prediction_3d": "prediction.glb",
+    "visuals/occupancy_ground_truth_3d": "occupancy_ground_truth.glb",
+    "visuals/occupancy_prediction_3d": "occupancy_prediction.glb",
 }
 
 

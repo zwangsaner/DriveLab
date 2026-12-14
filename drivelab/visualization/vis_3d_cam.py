@@ -5,13 +5,9 @@ from __future__ import annotations
 from pathlib import Path
 
 import numpy as np
-import torch
 import trimesh
-from matplotlib.backends.backend_agg import FigureCanvasAgg
 from matplotlib.collections import LineCollection
 from matplotlib.figure import Figure
-from matplotlib.lines import Line2D
-from matplotlib.patches import Patch
 from PIL import Image
 from shapely.geometry import LineString, box
 
@@ -26,10 +22,15 @@ from .bev_vis import (
     MAP_CLASSES,
     MAP_COLORS,
     POINT_COLOR,
+    _filter_boxes_in_roi,
     _hex_to_rgba,
+    _save_or_encode,
+    _scene_legend,
     _to_numpy,
+    comparison_layers,
     resolve_occ_palette,
 )
+from .voxel_vis import BOX_EDGES, VOXEL_BOX_COLOR, metric_grid, render_voxel_pair, voxel_surface
 
 DEFAULT_CAMERAS = (
     "CAM_FRONT",
@@ -49,23 +50,6 @@ SURROUND_LAYOUT_ORDER = (
     "CAM_BACK_RIGHT",
 )
 
-BOX_EDGES = np.array(
-    [
-        [0, 3],
-        [3, 7],
-        [7, 4],
-        [4, 0],
-        [1, 2],
-        [2, 6],
-        [6, 5],
-        [5, 1],
-        [0, 1],
-        [3, 2],
-        [7, 6],
-        [4, 5],
-    ],
-    dtype=np.int64,
-)
 FRONT_BOX_EDGES = np.array([[4, 5], [5, 6], [6, 7], [7, 4], [4, 6], [5, 7]], dtype=np.int64)
 BOX_TRIANGLES = np.array(
     [
@@ -91,55 +75,8 @@ _IMAGENET_STD = np.array([58.395, 57.12, 57.375], dtype=np.float32)
 
 def voxel_faces(labels, valid, bounds, *, free_class=0):
     """Yield exterior quads and their class IDs on the native XYZ grid."""
-    labels = np.asarray(labels)
-    valid = np.asarray(valid, dtype=bool)
-    occupied = valid & (labels >= 0) & (labels != 255) & (labels != free_class)
-    padded = np.pad(occupied, 1)
-    lower, upper = np.asarray(bounds, dtype=np.float64).reshape(2, 3)
-    pitch = (upper - lower) / labels.shape
-    core = [slice(1, size + 1) for size in labels.shape]
-    for axis, size in enumerate(labels.shape):
-        for direction in (-1, 1):
-            neighbor = core.copy()
-            neighbor[axis] = slice(1 + direction, 1 + direction + size)
-            cells = np.argwhere(occupied & ~padded[tuple(neighbor)])
-            if not len(cells):
-                continue
-            offset = np.zeros((4, 3), dtype=np.float64)
-            offset[:, axis] = int(direction > 0)
-            offset[:, (axis + 1) % 3] = (0, 1, 1, 0)
-            offset[:, (axis + 2) % 3] = (0, 0, 1, 1)
-            if direction < 0:
-                offset = offset[::-1]
-            yield lower + (cells[:, None, :] + offset) * pitch, labels[tuple(cells.T)]
-
-
-def exterior_voxel_centres(labels, valid, bounds, *, free_class=0, max_voxels=6000):
-    """Return ``(xyz_centres, class_ids)`` for exterior occupied voxels."""
-    labels = np.asarray(labels)
-    valid = np.asarray(valid, dtype=bool)
-    occupied = valid & (labels >= 0) & (labels != 255) & (labels != free_class)
-    if not occupied.any():
-        return np.zeros((0, 3), dtype=np.float32), np.zeros((0,), dtype=np.int64)
-    padded = np.pad(occupied, 1)
-    interior = (
-        padded[2:, 1:-1, 1:-1]
-        & padded[:-2, 1:-1, 1:-1]
-        & padded[1:-1, 2:, 1:-1]
-        & padded[1:-1, :-2, 1:-1]
-        & padded[1:-1, 1:-1, 2:]
-        & padded[1:-1, 1:-1, :-2]
-    )
-    surface = occupied & ~interior
-    cells = np.argwhere(surface)
-    if len(cells) > max_voxels:
-        step = max(1, len(cells) // max_voxels)
-        cells = cells[::step]
-    lower, upper = np.asarray(bounds, dtype=np.float64).reshape(2, 3)
-    pitch = (upper - lower) / labels.shape
-    xyz = (lower + (cells + 0.5) * pitch).astype(np.float32)
-    cls = labels[tuple(cells.T)].astype(np.int64)
-    return xyz, cls
+    for batch in voxel_surface(labels, valid, bounds, free_class=free_class):
+        yield batch.quads, batch.classes
 
 
 def _infer_camera_names(metainfo, num_views: int):
@@ -285,9 +222,6 @@ def _draw_camera_overlay(
     boxes=None,
     box_labels=None,
     vectors=None,
-    occ_xyz=None,
-    occ_cls=None,
-    occ_colors=None,
 ):
     h, w = int(view_hw[0]), int(view_hw[1])
     cropped = rgb_view[:h, :w]
@@ -300,26 +234,7 @@ def _draw_camera_overlay(
         spine.set_color(_SPINE_COLOR)
         spine.set_linewidth(0.8)
 
-    # 1. Project exterior foreground 3D occupancy voxels (far-to-near translucent overlay).
-    if occ_xyz is not None and len(occ_xyz) and occ_colors is not None:
-        hom = np.concatenate((occ_xyz, np.ones((len(occ_xyz), 1), dtype=np.float64)), axis=-1)
-        cam = hom @ proj_3x4.T
-        z = cam[:, 2]
-        front = z > 0.4
-        if front.any():
-            uv = cam[front, :2] / z[front, None]
-            inside = (uv[:, 0] >= 0) & (uv[:, 0] < w) & (uv[:, 1] >= 0) & (uv[:, 1] < h)
-            if inside.any():
-                uv = uv[inside]
-                depths = z[front][inside]
-                cls_vis = occ_cls[front][inside]
-                order = np.argsort(-depths)  # far to near
-                uv, depths, cls_vis = uv[order], depths[order], cls_vis[order]
-                sizes = np.clip(180.0 / np.maximum(depths, 1.5), 2.5, 26.0)
-                rgba = np.array([_hex_to_rgba(occ_colors[c % len(occ_colors)], 0.34) for c in cls_vis])
-                axis.scatter(uv[:, 0], uv[:, 1], s=sizes, c=rgba, marker="s", linewidths=0, zorder=2, rasterized=True)
-
-    # 2. Project 3D online vector map polylines (z = 0 in ego frame).
+    # Project online vector map polylines on the ego ground plane.
     if vectors is not None and len(vectors) > 0:
         pts_xy = _to_numpy(vectors.points)  # (L, P, 2)
         v_labels = _to_numpy(vectors.labels).astype(int)
@@ -333,7 +248,7 @@ def _draw_camera_overlay(
             colors = [_hex_to_rgba(MAP_COLORS[c % len(MAP_COLORS)], 0.92) for c in seg_cls[keep]]
             axis.add_collection(LineCollection(uv_segs, colors=colors, linewidths=1.65, zorder=3))
 
-    # 3. Project 3D detection boxes (12 wireframe edges + highlighted front face & cross).
+    # Draw boxes above the map, highlighting the front face and heading.
     if boxes is not None and len(boxes) > 0:
         corners = _to_numpy(boxes.corners)  # (B, 8, 3)
         b_labels = _to_numpy(box_labels) if box_labels is not None else None
@@ -370,7 +285,9 @@ def render_camera_projections(
     header_meta: str = "",
     output_path=None,
 ):
-    """Render 6-camera surround-view GT (top 2x3) vs Prediction (bottom 2x3) 3D projection panel."""
+    """Pair GT and prediction for each camera. Legacy occupancy inputs are ignored."""
+    if detection is None and vector_map is None:
+        return None
     rgb = _tensor_views_to_uint8_rgb(images_rgb)
     if rgb is None or len(rgb) == 0:
         return None
@@ -389,157 +306,77 @@ def render_camera_projections(
     ncols = 3 if len(ordered_indices) >= 3 else max(1, len(ordered_indices))
     nrows_per_group = int(np.ceil(len(ordered_indices) / ncols))
 
-    gt_boxes = detection.get("gt_boxes") if detection else None
-    gt_labels = detection.get("gt_labels") if detection else None
-    pred_boxes = detection.get("pred_boxes") if detection else None
-    pred_labels = detection.get("pred_labels") if detection else None
-    pred_scores = _to_numpy(detection.get("pred_scores")) if detection else None
-    if pred_boxes is not None and pred_scores is not None:
-        keep = pred_scores >= score_thr
-        pred_boxes = pred_boxes[torch.from_numpy(keep).to(pred_boxes.tensor.device)]
-        pred_labels = _to_numpy(pred_labels)[keep] if pred_labels is not None else None
-
-    gt_vec = vector_map.get("gt_vectors") if vector_map else None
-    pred_vec = vector_map.get("pred_vectors") if vector_map else None
-    if pred_vec is not None and hasattr(pred_vec, "scores"):
-        pred_vec = pred_vec[pred_vec.scores >= score_thr]
-
-    occ_gt_xyz, occ_gt_cls = None, None
-    occ_pr_xyz, occ_pr_cls = None, None
-    occ_names, occ_colors = None, None
-    if occupancy is not None:
-        gt_occ = _to_numpy(occupancy["occ_gt"])
-        pr_occ = _to_numpy(occupancy["occ_pred"])
-        gr = occupancy["grid_range"]
-        c_groups = occupancy.get("class_groups")
-        n_cls = len(c_groups) if c_groups is not None else (occupancy.get("num_classes") or 18)
-        occ_names, occ_colors, free_cls = resolve_occ_palette(
-            c_groups, num_classes=n_cls, free_class=occupancy.get("free_class", 0)
-        )
-        valid = gt_occ != 255
-        occ_gt_xyz, occ_gt_cls = exterior_voxel_centres(gt_occ, valid, gr, free_class=free_cls, max_voxels=4500)
-        occ_pr_xyz, occ_pr_cls = exterior_voxel_centres(pr_occ, valid, gr, free_class=free_cls, max_voxels=4500)
-
-    view_h, view_w = int(view_shapes[0, 0]), int(view_shapes[0, 1])
-    aspect_wh = max(1.3, min(3.0, view_w / max(view_h, 1)))
-    total_rows = 2 * nrows_per_group
+    layers = comparison_layers(detection, vector_map, score_thr)
+    view_h, view_w = map(int, view_shapes[0, :2])
+    aspect = max(1.3, min(3.0, view_w / max(view_h, 1)))
+    nrows = 2 * nrows_per_group
     fig_w = 15.6
-    row_h = (fig_w * 0.92 / ncols) / aspect_wh
-    fig_h = total_rows * row_h + 2.35
-
+    row_h = (fig_w * 0.93 / ncols) / aspect
+    fig_h = nrows * row_h + (nrows - 1) * 0.32 + 1.84
     figure = Figure(figsize=(fig_w, fig_h), dpi=140, facecolor=_BG_COLOR)
-    outer = figure.add_gridspec(
-        2,
-        1,
+    grid = figure.add_gridspec(
+        nrows,
+        ncols,
         left=0.025,
-        right=0.985,
-        top=0.885,
-        bottom=0.095,
-        hspace=0.14,
+        right=0.98,
+        top=1 - 1.05 / fig_h,
+        bottom=0.79 / fig_h,
+        wspace=0.035,
+        hspace=0.32 / row_h,
     )
-    gt_grid = outer[0].subgridspec(nrows_per_group, ncols, wspace=0.035, hspace=0.14)
-    pr_grid = outer[1].subgridspec(nrows_per_group, ncols, wspace=0.035, hspace=0.14)
-
-    for group_idx, (subgrid, group_title, b_cur, bl_cur, v_cur, o_xyz, o_cls) in enumerate(
-        (
-            (gt_grid, "Ground Truth", gt_boxes, gt_labels, gt_vec, occ_gt_xyz, occ_gt_cls),
-            (pr_grid, f"Prediction (≥{score_thr:g})", pred_boxes, pred_labels, pred_vec, occ_pr_xyz, occ_pr_cls),
-        )
-    ):
-        for slot, cam_idx in enumerate(ordered_indices):
-            r, c = divmod(slot, ncols)
-            ax = figure.add_subplot(subgrid[r, c])
+    # Front and rear each get a pair of rows, with matching cameras in the same column.
+    for slot, cam_idx in enumerate(ordered_indices):
+        row, col = divmod(slot, ncols)
+        camera = cam_names[cam_idx].removeprefix("CAM_").replace("_", " ")
+        for idx, (boxes, labels, _, vectors) in enumerate(layers):
+            axis = figure.add_subplot(grid[2 * row + idx, col])
             _draw_camera_overlay(
-                ax,
+                axis,
                 rgb[cam_idx],
                 projections[cam_idx],
                 view_shapes[cam_idx],
-                boxes=b_cur,
-                box_labels=bl_cur,
-                vectors=v_cur,
-                occ_xyz=o_xyz,
-                occ_cls=o_cls,
-                occ_colors=occ_colors,
+                boxes=boxes,
+                box_labels=labels,
+                vectors=vectors,
             )
-            short_cam = cam_names[cam_idx].removeprefix("CAM_").replace("_", " ")
-            prefix = f"{group_title} · " if slot == 0 else ""
-            ax.set_title(
-                f"{prefix}{short_cam}",
-                loc="left",
-                fontsize=9.2,
-                weight="bold" if slot == 0 else "semibold",
-                color=_TITLE_COLOR if slot == 0 else _SUBTITLE_COLOR,
-                pad=3.5,
+            axis.set_title(camera, loc="left", fontsize=9, weight="bold", color=_TITLE_COLOR, pad=4)
+            axis.set_title(
+                "Ground truth" if idx == 0 else "Prediction",
+                loc="right",
+                fontsize=9,
+                weight="bold",
+                color=_SUBTITLE_COLOR if idx == 0 else "#0D7779",
+                pad=4,
             )
 
-    active_names = []
+    tasks = []
     if detection is not None:
-        active_names.append("3D Boxes (thick front face)")
+        tasks.append("3D detection")
     if vector_map is not None:
-        active_names.append("Vector Map Polylines")
-    if occupancy is not None:
-        active_names.append("3D Occupancy Exterior Voxels")
+        tasks.append("vector map")
     figure.text(
         0.025,
-        0.952,
-        "Surround-Camera 3D Multi-Task Projection · GT vs Prediction",
+        1 - 0.36 / fig_h,
+        f"Surround cameras · {' + '.join(tasks)}",
         fontsize=17,
         weight="bold",
         color=_TITLE_COLOR,
     )
-    subtitle = " + ".join(active_names)
+    subtitle = f"Prediction score ≥ {score_thr:g}"
     if header_meta:
         subtitle = f"{header_meta} · {subtitle}"
-    figure.text(0.025, 0.918, subtitle, fontsize=9.5, color=_SUBTITLE_COLOR)
-
-    handles = []
-    if detection is not None:
-        class_names = detection.get("class_names", DETECTION_CLASSES)
-        for i in (0, 1, 8, 7, 9):
-            if i < len(class_names):
-                handles.append(
-                    Patch(
-                        facecolor=_hex_to_rgba(DETECTION_COLORS[i], 0.35),
-                        edgecolor=DETECTION_COLORS[i],
-                        linewidth=1.3,
-                        label=f"Box: {class_names[i].replace('_', ' ')}",
-                    )
-                )
-    if vector_map is not None:
-        for color, name in zip(MAP_COLORS, MAP_CLASSES):
-            handles.append(Line2D([], [], color=color, linewidth=2.0, label=f"Map: {name.replace('_', ' ')}"))
-    if occupancy is not None and occ_names is not None and occ_colors is not None:
-        present = np.unique(
-            np.concatenate(
-                [arr for arr in (occ_gt_cls, occ_pr_cls) if arr is not None and len(arr)]
-                or [np.zeros((0,), dtype=np.int64)]
-            )
-        )
-        for cls_id in present[:4]:
-            handles.append(Patch(facecolor=occ_colors[cls_id], edgecolor="none", label=f"OCC: {occ_names[cls_id]}"))
+    figure.text(0.025, 1 - 0.62 / fig_h, subtitle, fontsize=9.5, color=_SUBTITLE_COLOR)
+    handles = _scene_legend(detection, vector_map, layers)
     if handles:
         figure.legend(
             handles=handles,
             loc="lower center",
-            bbox_to_anchor=(0.5, 0.015),
-            ncol=min(8, len(handles)),
+            bbox_to_anchor=(0.5, 0.13 / fig_h),
+            ncol=min(7, len(handles)),
             frameon=False,
-            fontsize=8.3,
+            fontsize=8.7,
         )
-
-    canvas = FigureCanvasAgg(figure)
-    if output_path is not None:
-        output_path = Path(output_path)
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = output_path.with_suffix(".tmp.png")
-        figure.savefig(tmp, format="png")
-        tmp.replace(output_path)
-        figure.clear()
-        return output_path
-    canvas.draw()
-    rgba = np.asarray(canvas.buffer_rgba())[..., :3].copy()
-    figure.clear()
-    return rgba
+    return _save_or_encode(figure, output_path)
 
 
 def _gltf_xyz(xyz):
@@ -578,15 +415,60 @@ def _add_lines_3d(scene, name: str, segments_or_polylines, color_hex: str, alpha
     scene.add_geometry(path, geom_name=name)
 
 
-def _add_ego_vehicle_and_grid_3d(scene, bounds_xy=(-30.0, -30.0, 80.0, 30.0)):
-    # Metric ground reference grid on z = -1.6 m (below road) or z = 0 m
-    xmin, ymin, xmax, ymax = map(float, bounds_xy)
-    grid_lines = []
-    for x in np.arange(np.ceil(xmin / 10.0) * 10.0, xmax + 1e-5, 10.0):
-        grid_lines.append(np.array([[x, ymin, 0.0], [x, ymax, 0.0]], dtype=np.float32))
-    for y in np.arange(np.ceil(ymin / 10.0) * 10.0, ymax + 1e-5, 10.0):
-        grid_lines.append(np.array([[xmin, y, 0.0], [xmax, y, 0.0]], dtype=np.float32))
-    _add_lines_3d(scene, "Metric grid (10m)", grid_lines, "#CBD5E1", alpha=110)
+def _add_strokes_3d(scene, name, polylines, color, width):
+    """Give annotations a metric width in GLB viewers that draw lines one pixel wide."""
+    parts = [np.stack((line[:-1], line[1:]), axis=1) for line in polylines if len(line) > 1]
+    if not parts:
+        return
+    segments = np.concatenate(parts)
+    delta = segments[:, 1] - segments[:, 0]
+    length = np.linalg.norm(delta, axis=1)
+    keep = length > 1e-5
+    if not keep.any():
+        return
+    forward = delta[keep] / length[keep, None]
+    # Pick a stable perpendicular even for vertical box edges.
+    reference = np.eye(3)[np.abs(forward).argmin(axis=1)]
+    side = np.cross(forward, reference)
+    side /= np.linalg.norm(side, axis=1, keepdims=True)
+    up = np.cross(forward, side)
+    ring = np.stack((-side - up, -side + up, side + up, side - up), axis=1) * (width / 2)
+    corners = segments[keep, :, None, :] + ring[:, None, :, :]
+    offsets = 8 * np.arange(len(corners))[:, None, None]
+    material = trimesh.visual.material.PBRMaterial(baseColorFactor=_rgba_linear(color), doubleSided=True)
+    mesh = trimesh.Trimesh(
+        vertices=_gltf_xyz(corners.reshape(-1, 3)),
+        faces=(offsets + BOX_TRIANGLES).reshape(-1, 3),
+        process=False,
+        visual=trimesh.visual.TextureVisuals(material=material),
+    )
+    scene.add_geometry(mesh, geom_name=name)
+
+
+def _height_colors(xyz):
+    """Stable elevation scale in ego metres across GT, prediction and validation frames."""
+    heights = (-1.0, 0.0, 0.6, 1.8, 3.5, 7.0)
+    colors = np.array([_rgba_linear(c) for c in ("#526578", "#8297B0", "#68BEDE", "#9BD8DD", "#E0EACF", "#FFE4B9")])
+    return np.column_stack([np.interp(xyz[:, 2], heights, channel) for channel in colors.T]).astype(np.uint8)
+
+
+def _add_reference_plane(scene, bounds_xy):
+    """Keep point/box contrast in light viewers. Back-face culling exposes the underside."""
+    x0, y0, x1, y1 = bounds_xy
+    z = min(-0.5, scene.bounds[0, 1] - 0.10)  # glTF Y is ego height
+    vertices = _gltf_xyz([[x0, y0, z], [x1, y0, z], [x1, y1, z], [x0, y1, z]])
+    mat = trimesh.visual.material.PBRMaterial(baseColorFactor=_rgba_linear("#132436"), doubleSided=False)
+    plane = trimesh.Trimesh(
+        vertices=vertices,
+        faces=[[0, 1, 2], [0, 2, 3]],
+        process=False,
+        visual=trimesh.visual.TextureVisuals(material=mat),
+    )
+    scene.add_geometry(plane, geom_name="Reference plane")
+
+
+def _add_ego_vehicle_and_grid_3d(scene, bounds_xy, *, dark=False):
+    _add_lines_3d(scene, "Metric grid (10m)", metric_grid(bounds_xy), "#344D65" if dark else "#CBD5E1", alpha=110)
 
     # 3D Ego vehicle chassis box [-1.4, 2.8] x [-0.95, 0.95] x [0.0, 1.48]
     x0, x1, y0, y1, z0, z1 = -1.4, 2.8, -0.95, 0.95, 0.0, 1.48
@@ -604,7 +486,7 @@ def _add_ego_vehicle_and_grid_3d(scene, bounds_xy=(-30.0, -30.0, 80.0, 30.0)):
         dtype=np.float32,
     )
     mat = trimesh.visual.material.PBRMaterial(
-        baseColorFactor=_rgba_linear("#1E293B", alpha=220),
+        baseColorFactor=_rgba_linear("#386585" if dark else "#1E293B"),
         doubleSided=True,
     )
     ego_mesh = trimesh.Trimesh(
@@ -614,11 +496,15 @@ def _add_ego_vehicle_and_grid_3d(scene, bounds_xy=(-30.0, -30.0, 80.0, 30.0)):
         visual=trimesh.visual.TextureVisuals(material=mat),
     )
     scene.add_geometry(ego_mesh, geom_name="Ego vehicle")
-    _add_lines_3d(
+    _add_strokes_3d(
         scene,
         "Ego heading",
-        [np.array([[0.0, 0.0, 1.52], [3.4, 0.0, 1.52]], dtype=np.float32)],
-        "#38BDF8",
+        [
+            np.array([[0.0, 0.0, 1.6], [2.6, 0.0, 1.6]]),
+            np.array([[1.65, 0.6, 1.6], [2.6, 0.0, 1.6], [1.65, -0.6, 1.6]]),
+        ],
+        "#71E4FF",
+        0.15,
     )
 
 
@@ -731,6 +617,7 @@ def write_multitask_glb(
     vectors=None,
     map_bounds_xy=None,
     occ_labels=None,
+    occ_surface=None,
     occ_valid=None,
     occ_bounds=None,
     occ_colors=None,
@@ -740,52 +627,59 @@ def write_multitask_glb(
     metainfo=None,
     sample_token: str = "",
     max_points: int = 30000,
+    lidar_view: bool = False,
 ):
     """Export a self-contained metric 3D glTF binary (.glb) combining camera frustums, boxes, vector map, OCC, and LiDAR."""
     scene = trimesh.Scene(metadata=dict(frame=str(sample_token), ego_to_gltf="(x,y,z) -> (x,z,-y)", unit="m"))
 
     full_xy = det_bounds_xy or map_bounds_xy
+    if det_bounds_xy is not None and map_bounds_xy is not None:
+        full_xy = tuple(fn(x, y) for fn, x, y in zip((min, min, max, max), det_bounds_xy, map_bounds_xy))
     if full_xy is None and occ_bounds is not None:
         full_xy = (occ_bounds[0], occ_bounds[1], occ_bounds[3], occ_bounds[4])
     if full_xy is None:
         full_xy = (-30.0, -30.0, 80.0, 30.0)
 
-    _add_ego_vehicle_and_grid_3d(scene, bounds_xy=full_xy)
+    voxel_view = occ_surface is not None or occ_labels is not None
+    _add_ego_vehicle_and_grid_3d(scene, bounds_xy=full_xy, dark=lidar_view or voxel_view)
     if images_rgb is not None and metainfo is not None:
         _add_camera_frustums_3d(scene, images_rgb, metainfo)
 
-    # 1. Optional 3D LiDAR point cloud (camera-RGB colorized when cameras exist!).
+    # Keep exactly the same finite points and colours for GT and prediction.
     pts = _to_numpy(points)
     if pts is not None and len(pts):
         xyz = pts[:, :3]
         keep = (
-            (xyz[:, 0] >= full_xy[0])
+            np.isfinite(xyz).all(axis=1)
+            & (xyz[:, 0] >= full_xy[0])
             & (xyz[:, 0] < full_xy[2])
             & (xyz[:, 1] >= full_xy[1])
             & (xyz[:, 1] < full_xy[3])
         )
         xyz = xyz[keep]
         if len(xyz) > max_points:
-            xyz = xyz[:: max(1, len(xyz) // max_points)]
+            xyz = xyz[np.linspace(0, len(xyz) - 1, max_points, dtype=int)]
         if len(xyz):
-            rgba = _colorize_lidar_from_cameras(xyz, images_rgb, metainfo)
+            rgba = _height_colors(xyz) if lidar_view else _colorize_lidar_from_cameras(xyz, images_rgb, metainfo)
             scene.add_geometry(trimesh.points.PointCloud(_gltf_xyz(xyz), colors=rgba), geom_name="LiDAR")
 
-    # 2. Full-range 3D Detection Boxes (translucent class-colored 3D volumes + wireframe + heading stem).
-    if boxes is not None and len(boxes) > 0:
-        b_xy = det_bounds_xy or full_xy
-        centres = _to_numpy(boxes.gravity_center)[:, :2]
-        keep = (centres[:, 0] >= b_xy[0]) & (centres[:, 0] < b_xy[2]) & (centres[:, 1] >= b_xy[1]) & (centres[:, 1] < b_xy[3])
-        corners = _to_numpy(boxes.corners)[keep]
-        labels_np = _to_numpy(box_labels)[keep].astype(int) if box_labels is not None else np.full(len(corners), -1)
-        if len(corners):
-            unique_cls = np.unique(labels_np)
-            for cls_id in unique_cls:
-                mask = labels_np == cls_id
-                cls_corners = corners[mask]
-                color_hex = DETECTION_COLORS[cls_id % len(DETECTION_COLORS)] if cls_id >= 0 else DEFAULT_BOX_COLOR
-                cls_label = class_names[cls_id] if 0 <= cls_id < len(class_names) else "box"
+    # Match the box centres selected for the corresponding BEV or voxel preview.
+    boxes, labels_np, _ = _filter_boxes_in_roi(boxes, box_labels, bounds_xy=det_bounds_xy or full_xy)
+    if boxes is not None and len(boxes):
+        corners = _to_numpy(boxes.corners)
+        labels_np = labels_np.astype(int) if labels_np is not None else np.full(len(corners), -1)
+        unique_cls = np.unique(labels_np)
+        for cls_id in unique_cls:
+            mask = labels_np == cls_id
+            cls_corners = corners[mask]
+            color_hex = DETECTION_COLORS[cls_id % len(DETECTION_COLORS)] if cls_id >= 0 else DEFAULT_BOX_COLOR
+            cls_label = class_names[cls_id] if 0 <= cls_id < len(class_names) else "box"
 
+            if voxel_view:
+                color_hex = VOXEL_BOX_COLOR
+            elif lidar_view:
+                color_hex = {"car": "#2AE8AF", "truck": "#94ACFF", "pedestrian": "#FF709C"}.get(cls_label, color_hex)
+            else:
                 verts = _gltf_xyz(cls_corners.reshape(-1, 3))
                 offsets = 8 * np.arange(len(cls_corners), dtype=np.int64)[:, None, None]
                 faces = (offsets + BOX_TRIANGLES[None, :, :]).reshape(-1, 3)
@@ -802,10 +696,15 @@ def write_multitask_glb(
                 )
                 scene.add_geometry(box_mesh, geom_name=f"Boxes · {cls_label}")
 
-                edges = list(cls_corners[:, BOX_EDGES].reshape(-1, 2, 3))
-                box_mid = 0.5 * (cls_corners[:, 0] + cls_corners[:, 6])
-                front_mid = 0.5 * (cls_corners[:, 4] + cls_corners[:, 6])
-                stems = list(np.stack((box_mid, front_mid), axis=1))
+            edges = list(cls_corners[:, BOX_EDGES].reshape(-1, 2, 3))
+            box_mid = 0.5 * (cls_corners[:, 0] + cls_corners[:, 6])
+            front_mid = 0.5 * (cls_corners[:, 4] + cls_corners[:, 6])
+            stems = list(np.stack((box_mid, front_mid), axis=1))
+            if lidar_view or voxel_view:
+                _add_strokes_3d(
+                    scene, f"Box outlines · {cls_label}", [*edges, *stems], color_hex, 0.13 if lidar_view else 0.065
+                )
+            else:
                 _add_lines_3d(scene, f"Box outlines · {cls_label}", [*edges, *stems], color_hex)
 
     # 3. Full-range 3D Vector Map Polylines on z = 0.03 m.
@@ -820,33 +719,127 @@ def write_multitask_glb(
                 for clipped in _clip_polyline_xy(xy, roi):
                     z_col = np.full((len(clipped), 1), 0.03, dtype=np.float32)
                     lines_3d.append(np.concatenate((clipped, z_col), axis=1))
-            _add_lines_3d(scene, f"Map · {name}", lines_3d, MAP_COLORS[index])
+            if lidar_view:
+                _add_strokes_3d(scene, f"Map · {name}", lines_3d, ("#5E96FF", "#F27DD6", "#FF9448")[index], 0.20)
+            else:
+                _add_lines_3d(scene, f"Map · {name}", lines_3d, MAP_COLORS[index])
 
     # 4. Native-height 3D Semantic Occupancy exterior voxel surface meshes.
-    if occ_labels is not None and occ_valid is not None and occ_bounds is not None:
-        surface_faces = list(voxel_faces(occ_labels, occ_valid, occ_bounds, free_class=free_class))
-        if surface_faces and occ_colors is not None and occ_names is not None:
-            quads, classes = map(np.concatenate, zip(*surface_faces))
-            for category in np.unique(classes):
-                vertices = _gltf_xyz(quads[classes == category].reshape(-1, 3))
-                offsets = 4 * np.arange(len(vertices) // 4, dtype=np.int64)[:, None, None]
-                faces = (offsets + np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int64)).reshape(-1, 3)
-                material = trimesh.visual.material.PBRMaterial(
-                    baseColorFactor=_rgba_linear(occ_colors[int(category)], alpha=155),
-                    alphaMode="BLEND",
-                    doubleSided=True,
-                )
-                mesh = trimesh.Trimesh(
-                    vertices=vertices,
-                    faces=faces,
-                    process=False,
-                    visual=trimesh.visual.TextureVisuals(material=material),
-                )
-                scene.add_geometry(mesh, geom_name=f"Occupancy · {occ_names[int(category)]}")
+    if occ_surface is None and occ_labels is not None and occ_valid is not None and occ_bounds is not None:
+        occ_surface = voxel_surface(occ_labels, occ_valid, occ_bounds, free_class=free_class)
+    if occ_surface and occ_colors is not None and occ_names is not None:
+        quads = np.concatenate([batch.quads for batch in occ_surface])
+        classes = np.concatenate([batch.classes for batch in occ_surface])
+        light = np.concatenate([batch.light for batch in occ_surface])
+        for category in np.unique(classes):
+            cells = quads[classes == category]
+            vertices = _gltf_xyz(cells.reshape(-1, 3))
+            offsets = 4 * np.arange(len(cells), dtype=np.int64)[:, None, None]
+            faces = (offsets + np.array([[0, 1, 2], [0, 2, 3]], dtype=np.int64)).reshape(-1, 3)
+            material = trimesh.visual.material.PBRMaterial(
+                baseColorFactor=_rgba_linear(occ_colors[int(category)]), doubleSided=True
+            )
+            rgba = np.full((len(vertices), 4), 255, dtype=np.uint8)
+            rgba[:, :3] = light[classes == category].reshape(-1, 1)
+            visual = trimesh.visual.TextureVisuals(material=material)
+            visual.vertex_attributes["color"] = rgba
+            mesh = trimesh.Trimesh(vertices=vertices, faces=faces, process=False, visual=visual)
+            scene.add_geometry(mesh, geom_name=f"Occupancy · {occ_names[int(category)]}")
 
+    if lidar_view or voxel_view:
+        _add_reference_plane(scene, full_xy)
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = output.with_suffix(".tmp.glb")
     temporary.write_bytes(trimesh.exchange.gltf.export_glb(scene, include_normals=False, tree_postprocessor=_unlit))
     temporary.replace(output)
     return output
+
+
+def write_preview_scenes(
+    directory,
+    *,
+    detection=None,
+    vector_map=None,
+    occupancy=None,
+    points=None,
+    det_map_points=None,
+    vis_det_map_3d=True,
+    images_rgb=None,
+    metainfo=None,
+    sample_token="",
+    score_thr=0.25,
+    suffix="",
+    header_meta="",
+):
+    """Export matched pairs for the sensor overview, detection/map cloud and occupancy."""
+    directory = Path(directory)
+    layers = comparison_layers(detection, vector_map, score_thr)
+    paths = {}
+    if occupancy is not None:
+        gt = _to_numpy(occupancy["occ_gt"])
+        pred = _to_numpy(occupancy["occ_pred"])
+        if gt.shape != pred.shape:
+            raise ValueError(f"Mismatched occupancy shapes: GT {gt.shape} vs Pred {pred.shape}.")
+        names, colors, free_class = resolve_occ_palette(
+            occupancy.get("class_groups"),
+            num_classes=occupancy.get("num_classes", 18),
+            free_class=occupancy.get("free_class", 0),
+        )
+        # Ground truth defines visibility for both scenes, including predictions in unknown space.
+        valid = gt != 255
+        surfaces = [voxel_surface(grid, valid, occupancy["grid_range"], free_class=free_class) for grid in (gt, pred)]
+        paths["occupancy_voxels"] = render_voxel_pair(
+            directory / f"occupancy_voxels{suffix}.png",
+            gt,
+            pred,
+            occupancy["grid_range"],
+            names,
+            colors,
+            free_class,
+            layers,
+            header_meta,
+            surfaces,
+        )
+
+    for idx, (name, (boxes, labels, _, vectors)) in enumerate(zip(("ground_truth", "prediction"), layers)):
+        common = dict(
+            boxes=boxes,
+            box_labels=labels,
+            class_names=detection.get("class_names", DETECTION_CLASSES) if detection else DETECTION_CLASSES,
+            sample_token=sample_token,
+        )
+        if detection is not None or vector_map is not None:
+            scene = dict(
+                det_bounds_xy=detection["bounds_xy"] if detection else None,
+                map_bounds_xy=vector_map["bounds_xy"] if vector_map else None,
+                vectors=vectors,
+                **common,
+            )
+            if vis_det_map_3d:
+                paths[f"det_map_{name}"] = write_multitask_glb(
+                    directory / f"det_map_{name}{suffix}.glb",
+                    points=det_map_points if det_map_points is not None else points,
+                    lidar_view=True,
+                    max_points=120000,
+                    **scene,
+                )
+            paths[name] = write_multitask_glb(
+                directory / f"{name}{suffix}.glb",
+                points=points,
+                images_rgb=images_rgb,
+                metainfo=metainfo,
+                **scene,
+            )
+        if occupancy is not None:
+            # Use only the grid's bounds to frame the scene and select near-field boxes.
+            paths[f"occupancy_{name}"] = write_multitask_glb(
+                directory / f"occupancy_{name}{suffix}.glb",
+                occ_surface=surfaces[idx],
+                occ_bounds=occupancy["grid_range"],
+                occ_colors=colors,
+                occ_names=names,
+                free_class=free_class,
+                **common,
+            )
+    return paths

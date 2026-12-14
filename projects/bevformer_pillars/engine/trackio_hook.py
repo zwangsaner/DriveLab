@@ -12,4 +12,3 @@ class TrackioHook(BaseTrackioHook):
 
     default_project = "bevformer-pillars"
     show_lidar = True
-    history_attribute = "_prev_frames"
