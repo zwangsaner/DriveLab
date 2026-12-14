@@ -7,7 +7,13 @@ import numpy as np
 import torch
 from torch import nn
 
-from projects.sparse_camera.models.encoders.sparse_camera import BACKBONES, CameraEncoder, ProjectAndSample, QueryAttention
+from drivelab.deployment.onnx import export_and_verify
+from projects.sparse_camera.models.encoders.sparse_camera import (
+    BACKBONES,
+    CameraEncoder,
+    ProjectAndSample,
+    QueryAttention,
+)
 
 
 class BlockPrediction(nn.Module):
@@ -59,38 +65,21 @@ def probes(depth=50, weights=None, *, encoder_only=False):
 
 
 @torch.no_grad()
-def main():
-    import onnx
-    import onnxruntime as ort
-
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path, help="Destination for the ONNX files")
     parser.add_argument("--depth", type=int, choices=tuple(BACKBONES), default=50, help="ResNet depth (default 50)")
     parser.add_argument("--backbone-weights", type=Path, help="Local torchvision ResNet state dict including fc")
     parser.add_argument("--encoder-only", action="store_true", help="Export just the six-view encoder and neck")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     args.directory.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(42)
     torch.set_num_threads(2)
-    options = ort.SessionOptions()
-    options.intra_op_num_threads = 2
     for name, model, inputs, outputs in probes(args.depth, args.backbone_weights, encoder_only=args.encoder_only):
-        model.eval()
-        path = args.directory / f"{name}.onnx"
-        example = tuple(inputs.values())
-        result = model(*example)
-        expected = result if isinstance(result, tuple) else (result,)
-        torch.onnx.export(model, example, path, input_names=list(inputs), output_names=outputs, opset_version=17)
-        onnx.checker.check_model(str(path))
-        session = ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
-        actual = session.run(outputs, {key: x.numpy() for key, x in inputs.items()})
-        for key, ref, pred in zip(outputs, expected, actual, strict=True):
-            assert np.isfinite(pred).all()
-            np.testing.assert_allclose(pred, ref.numpy(), rtol=1e-4, atol=1e-4)
-            if name.startswith("sample_"):
-                np.testing.assert_array_equal(pred[0], 0.0)
-            error = np.max(np.abs(pred - ref.numpy()))
-            print(f"{name}/{key} {pred.shape} max_abs={error:.3g}", flush=True)
+        actual = export_and_verify(model, inputs, outputs, args.directory / f"{name}.onnx")
+        if name.startswith("sample_"):
+            for prediction in actual.values():
+                np.testing.assert_array_equal(prediction[0], 0.0)
 
 
 if __name__ == "__main__":

@@ -4,15 +4,15 @@ import numpy as np
 import pytest
 import torch
 from mmengine.config import Config
-from mmengine.registry import MODELS, TRANSFORMS
+from mmengine.registry import DATASETS, MODELS, TRANSFORMS
 from mmengine.structures import InstanceData
 
+from mmdet3d.structures import Det3DDataSample, LiDARInstance3DBoxes
 from projects.sparse_camera.engine.task_runner import configure_task_data
 from projects.sparse_camera.models.heads.sparse_blocks import SparseBlockHead
 from projects.sparse_camera.models.heads.sparse_camera import box_seeds
 from projects.sparse_camera.models.sparse_camera import aligned_projection
 from projects.sparse_camera.tools.export_sparse_camera import CONFIG, CameraGraph
-from mmdet3d.structures import Det3DDataSample, LiDARInstance3DBoxes
 
 
 def _config():
@@ -80,6 +80,30 @@ def test_sparse_pipeline_and_geometry():
         "PackMapDetInputs",
     ]
     assert [metric.type.__name__ for metric in single.val_evaluator] == ["VectorMapMetric"]
+
+
+def test_depth_training_accepts_nuscenes_sweep_metadata(tmp_path):
+    cfg = configure_task_data(_config())
+    dataset = DATASETS.build(
+        dict(
+            cfg.train_dataloader.dataset,
+            data_root=str(tmp_path),
+            pipeline=[],
+            history_pipeline=None,
+            with_det_annotations=False,
+            lazy_init=True,
+        )
+    )
+    record = dataset.parse_data_info(
+        dict(
+            images={},
+            lidar_points=dict(lidar_path="keyframe.bin", num_pts_feats=5),
+            lidar_sweeps=[dict(lidar_points=dict(lidar_path="sweeps/LIDAR_TOP/previous.bin"))],
+        )
+    )
+    assert record["lidar_path"] == str(tmp_path / "samples/LIDAR_TOP/keyframe.bin")
+    assert record["lidar_sweeps"][0]["lidar_points"]["lidar_path"] == str(tmp_path / "sweeps/LIDAR_TOP/previous.bin")
+    assert all("Sweep" not in step.type.__name__ for step in cfg.train_pipeline)
 
 
 def test_joint_sparse_training_and_camera_inference():

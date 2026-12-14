@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-trial="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-root="$(cd -- "$trial/../.." && pwd)"
+experiment="$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")"
+root="$(cd -- "$experiment/../.." && pwd)"
+trial="$root/work_dirs/${experiment##*/}"
+mkdir -p -- "$trial"
 cd -- "$root"
 model_python="${UV_PROJECT_ENVIRONMENT:-$root/.venv}/bin/python"
-trackio_python="${TRACKIO_PYTHON-$root/../AccelEngine/.venv/bin/python}"
+trackio_python="${TRACKIO_PYTHON-$model_python}"
 export MPLCONFIGDIR="$root/.deps/matplotlib"
 export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
 
@@ -19,8 +21,8 @@ for step in "$@"; do
     mkdir -p -- "$run"
     printf '%s Resuming OCC training to %s\n' "$(date -Is)" "$step"
     started_at=$(date +%s.%N)
-    "$model_python" -u -m bevformer_pillars.tools.train \
-        "$trial/$name.py" --work-dir "$run" >"$run/console.log" 2>&1
+    "$model_python" -u -m tools train bevformer_pillars \
+        "$experiment/$name.py" --work-dir "$run" >"$run/console.log" 2>&1
     mapfile -d '' -t scalars < <(
         find "$run" -mindepth 3 -maxdepth 3 -path '*/vis_data/scalars.json' -newermt "@$started_at" -print0
     )
@@ -30,7 +32,7 @@ for step in "$@"; do
     fi
     printf '%s Finished validation at %s\n' "$(date -Is)" "$step"
     [[ -x "$trackio_python" ]] || continue
-    if ! "$trackio_python" "$root/bevformer_pillars/tools/track_training.py" \
+    if ! "$trackio_python" "$root/projects/bevformer_pillars/tools/track_training.py" \
         --store "$root/work_dirs/trackio" metrics "${scalars[0]}" \
         --name ab-occ-head-ce-lovasz-20261203 --batch-size 4 --accumulation 5 \
         --preview-config "$run/$name.py" --preview-unit iter --preview-index 0 \

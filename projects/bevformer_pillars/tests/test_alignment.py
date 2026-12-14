@@ -4,13 +4,13 @@ from copy import deepcopy
 import numpy as np
 import pytest
 import torch
+from mmengine.dataset import Compose
+from mmengine.registry import MODELS, TASK_UTILS, TRANSFORMS
+from mmengine.structures import InstanceData
 from PIL import Image
 
 from mmdet3d.models import draw_heatmap_gaussian
 from mmdet3d.structures import LiDARInstance3DBoxes, LiDARPoints
-from mmengine.dataset import Compose
-from mmengine.registry import MODELS, TASK_UTILS, TRANSFORMS
-from mmengine.structures import InstanceData
 from projects.bevformer_pillars.datasets.transforms import (
     BEVFusionGlobalRotScaleTrans,
     CropMultiViewImages,

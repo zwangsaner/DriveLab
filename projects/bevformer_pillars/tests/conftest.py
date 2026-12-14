@@ -2,6 +2,7 @@
 import pytest
 from mmengine.config import Config
 from mmengine.registry import DefaultScope
+
 from projects.bevformer_pillars.engine.task_runner import configure_task_data
 from projects.bevformer_pillars.tests.helpers import SINGLE_SCALE_CONFIG
 

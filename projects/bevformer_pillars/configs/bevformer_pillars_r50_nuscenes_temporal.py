@@ -1,6 +1,7 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from mmengine.config import read_base
 
+from mmdet3d.datasets.transforms import Pack3DDetInputs
 from projects.bevformer_pillars.datasets.nuscenes import (
     SceneSequentialSampler,
     TemporalDet3DDataPreprocessor,
@@ -12,7 +13,6 @@ from projects.bevformer_pillars.models.encoders.view_transform import (
 from projects.bevformer_pillars.models.temporal_detector import (
     TemporalBEVFormerPillarFusion,
 )
-from mmdet3d.datasets.transforms import Pack3DDetInputs
 
 with read_base():
     from ._base_.nuscenes_data import (

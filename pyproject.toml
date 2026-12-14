@@ -20,6 +20,7 @@ dependencies = [
 
 [dependency-groups]
 dev = ["pytest"]
+deploy = ["onnx==1.19.1", "onnxruntime==1.23.2"]
 
 [tool.uv]
 package = false

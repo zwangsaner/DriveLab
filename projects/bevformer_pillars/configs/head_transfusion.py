@@ -4,13 +4,13 @@ from mmdet.models.task_modules.assigners import FocalLossCost
 from mmengine.config import read_base
 from torch.nn import LayerNorm, ReLU
 
+from mmdet3d.structures.ops import BboxOverlaps3D
 from projects.bevformer_pillars.models.heads.detection_head import (
     AlignedTransFusionBBoxCoder,
     AlignedTransFusionHead,
 )
 from projects.bevformer_pillars.models.heads.transfusion_boxes import BBoxBEVL1Cost, HungarianAssigner3D, IoU3DCost
 from projects.bevformer_pillars.models.heads.transfusion_decoder import TransformerDecoderLayer
-from mmdet3d.structures.ops import BboxOverlaps3D
 
 with read_base():
     from ._base_.bevformer_pillars import model, pretrained_checkpoints

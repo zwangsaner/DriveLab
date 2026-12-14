@@ -24,6 +24,8 @@
 
 ## 运行
 
+在仓库根目录运行 `python -m tools list bevformer_pillars` 查看配置别名，运行 `python -m tools inspect bevformer_pillars single_scale` 查看数据流程和评估器。下文的项目入口仍可直接使用。[统一训练命令](../../README.md#训练与评估) · [历史实验](../../experiments/README.md)
+
 配置采用 MMEngine 纯 Python 写法。在 IDE 中将解释器指向仓库根目录的 `.venv/bin/python`，可从 `type=ResNet`、`type=HardVFE` 或 `type=SingleFrameBEVFormer` 跳转到实现。默认构建 MMDetection 的 ResNet-50，所有阶段参与训练，BatchNorm 在训练时更新运行统计量。[单尺度配置](configs/bevformer_pillars_r50_nuscenes_single_scale.py) · [时序配置](configs/bevformer_pillars_r50_nuscenes_temporal.py)
 
 `uv` 使用系统 Python 3.12 创建 `.venv`。项目使用 PyTorch 2.7.1（CUDA 12.8）、MMEngine 0.11.0rc3、MMDetection3D 1.4.0 和 MMDetection 3.3.0。MMEngine 的候选版包含 Python 3.12 配置解析修复。MMDetection3D 和 MMDetection 要求 `mmcv<2.2.0`，因此使用 MMCV 2.1.0。[MMEngine 配置修复](https://github.com/open-mmlab/mmengine/pull/1669) · [版本兼容表](https://mmdetection3d.readthedocs.io/en/latest/notes/faq.html)
@@ -185,11 +187,11 @@ uv run --no-sync python -m projects.bevformer_pillars.tools.finetune_panobench \
 
 联合阶段结束后使用原验证集评估三个任务，额外记录占用前景召回 `occ/foreground_recall`。导入该阶段的 Trackio 日志时使用 `--preview-unit iter`，验证步数直接从标量日志读取。
 
-下列历史实验脚本使用各自保存的配置与类别映射，复现实验时请配套使用原检查点。设置上文的两个数据路径，并将历史检查点放到对应实验配置的 `load_from` 路径。脚本将指标和新检查点写入当前检出的 `work_dirs`。验证脚本默认使用验证循环，传入 `test` 和检查点路径即可运行测试循环。续训脚本默认依次运行到 4000 和 6000 步，也可传入已有 `to<步数>.py` 配置的目标步数。[加权训练](../../work_dirs/panobench_metric_finetune_20261202/run_weighted.sh) · [验证与测试](../../work_dirs/panobench_metric_finetune_20261202/run_calibrated_validation.sh) · [Lovász 续训](../../work_dirs/panobench_occ_lovasz_resume_20261203/run_continue.sh)
+下列历史实验脚本使用各自保存的配置与类别映射，复现实验时请配套使用原检查点。设置上文的两个数据路径，并将历史检查点放到对应实验配置的 `load_from` 路径。脚本将指标和新检查点写入当前检出的 `work_dirs`。验证脚本默认使用验证循环，传入 `test` 和检查点路径即可运行测试循环。续训脚本默认依次运行到 4000 和 6000 步，也可传入已有 `to<步数>.py` 配置的目标步数。[加权训练](../../experiments/panobench_metric_finetune_20261202/run_weighted.sh) · [验证与测试](../../experiments/panobench_metric_finetune_20261202/run_calibrated_validation.sh) · [Lovász 续训](../../experiments/panobench_occ_lovasz_resume_20261203/run_continue.sh)
 
 ### TrackioHook 曲线与三任务可视化
 
-所有训练配置默认启用原生 `TrackioHook`（[实现](engine/trackio_hook.py) · [3D 与相机投影](engine/vis_3d_cam.py) · [BEV 渲染](engine/bev_vis.py)），主进程直接向 `work_dirs/trackio` 写入训练总损失、分任务与辅助损失、核心及逐类别验证指标（`NDS`、`mAP`、TP 误差、三类地图 AP、各语义类占用 IoU），无需额外部署日志跟随进程。每次验证时，`TrackioHook` 直接复用验证前向输出与输入图像/点云，同时生成并记录三类可视化：
+所有训练配置默认启用原生 `TrackioHook`（[实现](engine/trackio_hook.py) · [3D 与相机投影](../../drivelab/visualization/vis_3d_cam.py) · [BEV 渲染](../../drivelab/visualization/bev_vis.py)），主进程直接向 `work_dirs/trackio` 写入训练总损失、分任务与辅助损失、核心及逐类别验证指标（`NDS`、`mAP`、TP 误差、三类地图 AP、各语义类占用 IoU），无需额外部署日志跟随进程。每次验证时，`TrackioHook` 直接复用验证前向输出与输入图像/点云，同时生成并记录三类可视化：
 
 - **六路环视相机 3D 投影对比图**（`visuals/camera_projection`）：将真值与预测的 3D 检测框（高亮车头面与近裁剪）、矢量地图折线及近场 3D 占用外表面体素联合投影到六路环视图像上；
 - **内嵌六路相机视锥纹理的交互式 3D 场景**（`visuals/ground_truth_3d`、`visuals/prediction_3d`，`trackio.Object3D`）：在可旋转 3D 空间内同时展示六路相机视锥纹理画面、相机着色 LiDAR 点云、全域 3D 检测框、车身平面矢量地图折线及原生高度 3D 语义占用网格；

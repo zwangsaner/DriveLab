@@ -6,6 +6,7 @@ import pytest
 from mmengine.config import Config
 from mmengine.runner import Runner
 from torch.nn import Linear
+
 from projects.bevformer_pillars.engine.task_runner import BEVTaskRunner
 from projects.bevformer_pillars.tests.helpers import SINGLE_SCALE_CONFIG
 from projects.bevformer_pillars.tools import test as test_cli

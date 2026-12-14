@@ -11,7 +11,6 @@ from mmengine.structures import InstanceData
 from trackio.sqlite_storage import SQLiteStorage
 
 from mmdet3d.structures import Det3DDataSample, LiDARInstance3DBoxes
-
 from projects.bevformer_pillars import TrackioHook
 from projects.bevformer_pillars.engine.bev_vis import (
     corridor_profile_xz,
@@ -22,7 +21,14 @@ from projects.bevformer_pillars.engine.task_runner import configure_task_data
 from projects.bevformer_pillars.tests.helpers import SINGLE_SCALE_CONFIG
 from projects.bevformer_pillars.tools import track_training
 from projects.bevformer_pillars.tools.panobench_scene import voxel_faces, write_scene
-from projects.bevformer_pillars.tools.render_panobench import BOX_COLOR, MAP_COLORS, OCC_COLORS, OCC_NAMES, POINT_COLOR, top_occupancy
+from projects.bevformer_pillars.tools.render_panobench import (
+    BOX_COLOR,
+    MAP_COLORS,
+    OCC_COLORS,
+    OCC_NAMES,
+    POINT_COLOR,
+    top_occupancy,
+)
 from projects.bevformer_pillars.tools.track_training import select_metrics
 
 

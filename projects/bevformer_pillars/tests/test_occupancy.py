@@ -2,8 +2,8 @@
 import numpy as np
 import pytest
 import torch
-
 from mmengine.structures import BaseDataElement
+
 from projects.bevformer_pillars.datasets.occ_data import LoadOcc3D
 from projects.bevformer_pillars.datasets.transforms import ToKeyEgo
 from projects.bevformer_pillars.evaluation.occ_metric import Occ3DMetric

@@ -178,7 +178,7 @@ grid_size = [
     1,
 ]
 launcher = 'none'
-load_from = '{{fileDirname}}/../panobench_occ_head_ab_20261203/ce_lovasz/iter_2000.pth'
+load_from = '{{fileDirname}}/../../work_dirs/panobench_occ_lovasz_resume_20261203/to4000/iter_4000.pth'
 log_level = 'INFO'
 log_processor = dict(
     by_epoch=False, type='mmengine.runner.LogProcessor', window_size=50)
@@ -1020,7 +1020,7 @@ test_pipeline = [
         ),
         type='bevformer_pillars.datasets.map_data.PackMapDetInputs'),
 ]
-train_cfg = dict(max_iters=4000, type='IterBasedTrainLoop', val_interval=2000)
+train_cfg = dict(max_iters=6000, type='IterBasedTrainLoop', val_interval=2000)
 train_dataloader = dict(
     batch_size=4,
     dataset=dict(
@@ -1654,7 +1654,7 @@ val_evaluator = [
 validate_bev_grid = True
 visualizer = dict(
     name=
-    'panobench-finetune:{{fileDirname}}/to4000',
+    'panobench-finetune:{{fileDirname}}/../../work_dirs/panobench_occ_lovasz_resume_20261203/to6000',
     _scope_='mmdet3d',
     type='mmdet3d.visualization.Det3DLocalVisualizer',
     vis_backends=[
@@ -1665,4 +1665,4 @@ voxel_size = [
     0.3,
     6.4,
 ]
-work_dir = '{{fileDirname}}/to4000'
+work_dir = '{{fileDirname}}/../../work_dirs/panobench_occ_lovasz_resume_20261203/to6000'

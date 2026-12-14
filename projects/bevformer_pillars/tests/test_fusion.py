@@ -6,12 +6,14 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
-from torch.nn import functional as F
 from mmengine.config import Config
 from mmengine.dataset import Compose, pseudo_collate
 from mmengine.registry import DATASETS, MODELS
 from mmengine.structures import InstanceData, PixelData
 from PIL import Image
+from torch.nn import functional as F
+
+from mmdet3d.structures import Det3DDataSample, LiDARInstance3DBoxes
 from projects.bevformer_pillars.datasets.transforms import FilterLidarRange, ToKeyEgo
 from projects.bevformer_pillars.models.encoders import view_transform
 from projects.bevformer_pillars.models.encoders.image_fpn import GeneralizedLSSFPN
@@ -24,8 +26,6 @@ from projects.bevformer_pillars.tests.helpers import (
     build_small_model,
     image_meta,
 )
-
-from mmdet3d.structures import Det3DDataSample, LiDARInstance3DBoxes
 
 
 @pytest.mark.parametrize("no_norm_on_lateral", [False, True])

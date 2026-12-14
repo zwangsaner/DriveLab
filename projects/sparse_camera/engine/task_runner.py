@@ -1,26 +1,17 @@
 """Select camera supervision and evaluation from the enabled sparse heads."""
 
 from copy import deepcopy
-from pathlib import Path
 
-from mmengine.dist import master_only
 from mmengine.registry import RUNNERS
-from mmengine.runner import Runner
 
-
-def _component_name(config):
-    component = config["type"]
-    return component.rsplit(".", 1)[-1] if isinstance(component, str) else component.__name__
+from drivelab.engine.runner import ExperimentRunner, remove_disabled_hooks
+from drivelab.engine.runner import component_name as _component_name
 
 
 def configure_task_data(cfg):
     """Apply head overrides to the pipelines, including configs reloaded from a run."""
     cfg = deepcopy(cfg)
-    hooks = cfg.get("default_hooks")
-    if isinstance(hooks, dict):
-        builtin_hooks = {"runtime_info", "timer", "sampler_seed", "logger", "param_scheduler", "checkpoint"}
-        for name in [key for key, value in hooks.items() if value is None and key not in builtin_hooks]:
-            hooks.pop(name)
+    remove_disabled_hooks(cfg)
     model = cfg.model
     if cfg.get("enable_occ") is False:
         model.occ_head = None
@@ -85,17 +76,7 @@ def configure_task_data(cfg):
 
 
 @RUNNERS.register_module()
-class SparseTaskRunner(Runner):
+class SparseTaskRunner(ExperimentRunner):
     @classmethod
     def from_cfg(cls, cfg):
         return super().from_cfg(configure_task_data(cfg))
-
-    @master_only
-    def dump_config(self):
-        # Preserve the original config when resuming from a work directory snapshot.
-        if self.cfg.filename:
-            source = Path(self.cfg.filename)
-            if (Path(self.work_dir) / source.name).resolve() == source.resolve():
-                self.cfg.dump(Path(self.log_dir) / source.name)
-                return
-        super().dump_config()

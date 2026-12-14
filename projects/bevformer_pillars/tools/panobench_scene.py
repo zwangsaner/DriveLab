@@ -4,7 +4,7 @@ import numpy as np
 import trimesh
 from shapely.geometry import LineString, box
 
-from ..datasets.map_data import MAP_CLASSES, _lines
+from drivelab.datasets.nuscenes.map_data import MAP_CLASSES, _lines
 
 BOX_EDGES = np.array(
     [

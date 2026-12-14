@@ -19,7 +19,6 @@ from mmdet3d.datasets.transforms import LoadPointsFromFile, Pack3DDetInputs
 from mmdet3d.models.backbones import SECOND
 from mmdet3d.models.necks import SECONDFPN
 from mmdet3d.models.voxel_encoders import HardVFE
-
 from projects.bevformer_pillars import PointToPillars, SingleFrameBEVFormer
 from projects.bevformer_pillars.datasets.occ_data import LoadOcc3D
 from projects.bevformer_pillars.datasets.transforms import BEVFusionGlobalRotScaleTrans

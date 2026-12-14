@@ -4,6 +4,14 @@ from os import getenv
 from mmengine.config import read_base
 from mmengine.dataset import DefaultSampler
 
+from mmdet3d.datasets import CBGSDataset, NuScenesDataset
+from mmdet3d.datasets.transforms import (
+    LoadAnnotations3D,
+    LoadPointsFromFile,
+    ObjectNameFilter,
+    Pack3DDetInputs,
+    PointShuffle,
+)
 from projects.bevformer_pillars.datasets.map_data import (
     LoadNuScenesMapVectors,
     PackMapDetInputs,
@@ -27,14 +35,6 @@ from projects.bevformer_pillars.datasets.transforms import (
 from projects.bevformer_pillars.evaluation.detection_metric import EgoNuScenesMetric
 from projects.bevformer_pillars.evaluation.map_metric import VectorMapMetric
 from projects.bevformer_pillars.evaluation.occ_metric import Occ3DMetric
-from mmdet3d.datasets import CBGSDataset, NuScenesDataset
-from mmdet3d.datasets.transforms import (
-    LoadAnnotations3D,
-    LoadPointsFromFile,
-    ObjectNameFilter,
-    Pack3DDetInputs,
-    PointShuffle,
-)
 
 with read_base():
     from ..bev_grid import (

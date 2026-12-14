@@ -9,6 +9,8 @@ from pathlib import Path
 import numpy as np
 import torch
 
+from drivelab.geometry.vectors import MAP_CLASSES
+
 if "MPLCONFIGDIR" not in os.environ:
     _default_mpl = Path.home() / ".config" / "matplotlib"
     if not os.access(_default_mpl, os.W_OK):
@@ -50,7 +52,6 @@ DETECTION_COLORS = (
 )
 DEFAULT_BOX_COLOR = "#007E8A"
 POINT_COLOR = "#7A899E"
-MAP_CLASSES = ("divider", "ped_crossing", "boundary")
 MAP_COLORS = ("#2F5FD0", "#C23B85", "#C86419")
 
 # PanoBench raw 17-class palette (index 0 = Free, plus trailing Unobserved).

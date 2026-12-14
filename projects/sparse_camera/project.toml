@@ -1,0 +1,6 @@
+[configs]
+mdc610 = "sparse_camera_r50_mdc610.py"
+
+[tools]
+export = "export_sparse_camera"
+probe = "probe_mdc_camera"

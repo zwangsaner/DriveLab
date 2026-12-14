@@ -2,7 +2,6 @@
 
 from types import SimpleNamespace
 
-import numpy as np
 import torch
 from mmengine.config import Config
 from mmengine.logging import MessageHub
@@ -11,7 +10,6 @@ from mmengine.structures import InstanceData
 from trackio.sqlite_storage import SQLiteStorage
 
 from mmdet3d.structures import Det3DDataSample, LiDARInstance3DBoxes
-
 from projects.sparse_camera.engine.task_runner import configure_task_data
 from projects.sparse_camera.engine.trackio_hook import TrackioHook, select_trackio_metrics
 from projects.sparse_camera.tools.export_sparse_camera import CONFIG

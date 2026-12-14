@@ -6,6 +6,11 @@ from mmengine.config import read_base
 from mmengine.model import PretrainedInit
 from torch.nn import BatchNorm2d, Conv2d
 
+from mmdet3d.models.backbones import SECOND
+from mmdet3d.models.data_preprocessors import Det3DDataPreprocessor
+from mmdet3d.models.middle_encoders import PointPillarsScatter
+from mmdet3d.models.necks import SECONDFPN
+from mmdet3d.models.voxel_encoders import HardVFE
 from projects.bevformer_pillars.models.detector import BEVFormerPillarFusion
 from projects.bevformer_pillars.models.encoders.image_fpn import GeneralizedLSSFPN
 from projects.bevformer_pillars.models.encoders.pillar import PointToPillars
@@ -14,11 +19,6 @@ from projects.bevformer_pillars.models.encoders.view_transform import (
 )
 from projects.bevformer_pillars.models.fusion import ConvFuser
 from projects.bevformer_pillars.models.heads.perspective_head import Perspective3DHead
-from mmdet3d.models.backbones import SECOND
-from mmdet3d.models.data_preprocessors import Det3DDataPreprocessor
-from mmdet3d.models.middle_encoders import PointPillarsScatter
-from mmdet3d.models.necks import SECONDFPN
-from mmdet3d.models.voxel_encoders import HardVFE
 
 with read_base():
     from ..bev_grid import (

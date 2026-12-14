@@ -1,21 +1,16 @@
 # Copyright (c) OpenMMLab. All rights reserved.
 from copy import deepcopy
-from pathlib import Path
 
-from mmengine.dist import master_only
 from mmengine.registry import RUNNERS
-from mmengine.runner import Runner
+
+from drivelab.engine.runner import ExperimentRunner, remove_disabled_hooks
+from drivelab.engine.runner import component_name as _component_name
 
 from ..datasets.nuscenes import NuScenesSensorDataset
 from ..geometry.grid import derive_bev_grid
 from .config import occ_target_from_head, with_pretrained_checkpoints
 
 _OCC_TARGET_TYPES = {"LoadOcc3D", "LoadPanoBenchNuScenes"}
-
-
-def _component_name(config):
-    component = config["type"]
-    return component.rsplit(".", 1)[-1] if isinstance(component, str) else component.__name__
 
 
 def _apply_experiment_options(cfg):
@@ -203,11 +198,7 @@ def configure_task_data(cfg):
             cfg.occ_evaluator["target"] = occ_target
             cfg.occ_evaluator["num_classes"] = occ.get("num_classes", 18)
 
-    hooks = cfg.get("default_hooks")
-    if isinstance(hooks, dict):
-        builtin_hooks = {"runtime_info", "timer", "sampler_seed", "logger", "param_scheduler", "checkpoint"}
-        for name in [key for key, value in hooks.items() if value is None and key not in builtin_hooks]:
-            hooks.pop(name)
+    hooks = remove_disabled_hooks(cfg)
     visualization = (hooks or {}).get("visualization") or {}
     draw_gt_boxes = boxes and visualization.get("draw", False) and visualization.get("draw_gt", False)
     for split in ("train", "val", "test"):
@@ -283,18 +274,7 @@ def configure_task_data(cfg):
 
 
 @RUNNERS.register_module()
-class BEVTaskRunner(Runner):
-    @master_only
-    def dump_config(self):
-        if self.cfg.filename is not None:
-            source = Path(self.cfg.filename)
-            destination = Path(self.work_dir) / source.name
-            if destination.resolve() == source.resolve():
-                # Config.dump sorts mappings, which can change module registration order.
-                self.cfg.dump(Path(self.log_dir) / source.name)
-                return
-        super().dump_config()
-
+class BEVTaskRunner(ExperimentRunner):
     @classmethod
     def from_cfg(cls, cfg, *, tta=False):
         tta_model = cfg.get("tta_model")

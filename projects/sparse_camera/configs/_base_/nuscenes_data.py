@@ -22,6 +22,8 @@ nuscenes_version = getenv("NUSCENES_VERSION", "v1.0-trainval")
 image_size = (256, 704)
 data_prefix = dict(
     pts="samples/LIDAR_TOP",
+    # MMDetection3D resolves sweep metadata even when depth uses only the keyframe.
+    sweeps="sweeps/LIDAR_TOP",
     **{cam: "samples/" + cam for cam in cameras},
 )
 meta_keys = (

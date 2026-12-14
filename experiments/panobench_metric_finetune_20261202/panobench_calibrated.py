@@ -178,7 +178,7 @@ grid_size = [
     1,
 ]
 launcher = 'none'
-load_from = '{{fileDirname}}/../panobench_rms_finetune_20261201/rms256/joint/iter_4000.pth'
+load_from = '{{fileDirname}}/../../work_dirs/panobench_metric_finetune_20261202/occ_calibrated.pth'
 log_level = 'INFO'
 log_processor = dict(
     by_epoch=False, type='mmengine.runner.LogProcessor', window_size=50)
@@ -456,7 +456,7 @@ model = dict(
             5.4,
         ],
         type='bevformer_pillars.models.heads.map_head.MapTRv2Head'),
-    occ_bev_grad_scale=2,
+    occ_bev_grad_scale=2.0,
     occ_head=dict(
         bev_grid_range=[
             -30.0,
@@ -470,32 +470,13 @@ model = dict(
             184,
             100,
         ],
-        class_weights=[
-            0.8,
-            1.1668,
-            2.0,
-            1.2222,
-            0.85,
-            1.3757,
-            2.0,
-            1.4603,
-            2.0,
-            1.1062,
-            0.85,
-            0.85,
-            0.9308,
-            0.85,
-            0.85,
-            0.85,
-            0.85,
-        ],
         hidden_channels=256,
         in_channels=256,
         loss_weight=1.0,
         num_classes=17,
         num_z=32,
         output_resolution=0.2,
-        predictor_rms=256,
+        predictor_rms=256.0,
         roi_xy=(
             -10.0,
             -10.0,
@@ -762,7 +743,7 @@ pretrained_checkpoints = dict(
     lidar=
     'https://download.openmmlab.com/mmdetection3d/v1.0.0_models/centerpoint/centerpoint_02pillar_second_secfpn_circlenms_4x8_cyclic_20e_nus/centerpoint_02pillar_second_secfpn_circlenms_4x8_cyclic_20e_nus_20220811_031844-191a3822.pth'
 )
-randomness = dict(seed=20261204)
+randomness = dict(seed=20261203)
 resolved_bev_grid_inputs = (
     (
         -30.0,
@@ -1683,7 +1664,7 @@ val_evaluator = [
 validate_bev_grid = True
 visualizer = dict(
     name=
-    'panobench-finetune:{{fileDirname}}/weighted',
+    'panobench-calibration:{{fileDirname}}/../../work_dirs/panobench_metric_finetune_20261202/calibrated',
     _scope_='mmdet3d',
     type='mmdet3d.visualization.Det3DLocalVisualizer',
     vis_backends=[
@@ -1694,4 +1675,4 @@ voxel_size = [
     0.3,
     6.4,
 ]
-work_dir = '{{fileDirname}}/weighted'
+work_dir = '{{fileDirname}}/../../work_dirs/panobench_metric_finetune_20261202/calibrated'

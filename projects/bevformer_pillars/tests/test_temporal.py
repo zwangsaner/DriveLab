@@ -4,14 +4,14 @@ import json
 import numpy as np
 import pytest
 import torch
-from PIL import Image
-
-from mmdet3d.structures import Det3DDataSample, LiDARInstance3DBoxes
 from mmengine.config import Config
 from mmengine.dataset import pseudo_collate
 from mmengine.fileio import dump
 from mmengine.registry import DATASETS, MODELS
 from mmengine.structures import InstanceData, PixelData
+from PIL import Image
+
+from mmdet3d.structures import Det3DDataSample, LiDARInstance3DBoxes
 from projects.bevformer_pillars.datasets.nuscenes import SceneSequentialSampler
 from projects.bevformer_pillars.datasets.transforms import CropMultiViewImages, FormatMultiViewImages, RandomImageFlip
 from projects.bevformer_pillars.engine.task_runner import configure_task_data
@@ -245,7 +245,7 @@ def test_temporal_dataset_pairs_and_scene_sampler(temporal_cfg, tmp_path, monkey
     )
     for rank, indices in enumerate(([2, *range(4, len(frames)), 0], [1, 3])):
         monkeypatch.setattr(
-            "projects.bevformer_pillars.datasets.nuscenes.get_dist_info",
+            "drivelab.datasets.nuscenes.temporal.get_dist_info",
             lambda: (rank, 2),
         )
         assert list(SceneSequentialSampler(dataset)) == indices

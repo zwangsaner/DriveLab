@@ -26,7 +26,7 @@ bev_shape = [
 default_hooks = dict(
     checkpoint=dict(
         by_epoch=False,
-        interval=4000,
+        interval=1000,
         save_last=True,
         type='mmengine.hooks.CheckpointHook'),
     logger=dict(
@@ -178,7 +178,7 @@ grid_size = [
     1,
 ]
 launcher = 'none'
-load_from = '{{fileDirname}}/occ_calibrated.pth'
+load_from = '{{fileDirname}}/../../work_dirs/panobench_occ_head_ab_20261203/ce_lovasz/iter_2000.pth'
 log_level = 'INFO'
 log_processor = dict(
     by_epoch=False, type='mmengine.runner.LogProcessor', window_size=50)
@@ -456,7 +456,7 @@ model = dict(
             5.4,
         ],
         type='bevformer_pillars.models.heads.map_head.MapTRv2Head'),
-    occ_bev_grad_scale=2.0,
+    occ_bev_grad_scale=1.0,
     occ_head=dict(
         bev_grid_range=[
             -30.0,
@@ -470,9 +470,11 @@ model = dict(
             184,
             100,
         ],
+        free_class=0,
         hidden_channels=256,
         in_channels=256,
         loss_weight=1.0,
+        lovasz_weight=0.5,
         num_classes=17,
         num_z=32,
         output_resolution=0.2,
@@ -560,14 +562,7 @@ model = dict(
         ],
         with_cluster_center=True,
         with_voxel_center=True),
-    trainable_modules=(
-        'fusion_layer',
-        'pts_backbone',
-        'pts_neck',
-        'bbox_head',
-        'map_head',
-        'occ_head',
-    ),
+    trainable_modules=('occ_head', ),
     type='bevformer_pillars.models.detector.BEVFormerPillarFusion',
     view_transform=dict(
         bev_shape=[
@@ -675,12 +670,7 @@ optim_wrapper = dict(
     accumulative_counts=5,
     clip_grad=dict(max_norm=35, norm_type=2),
     loss_scale=dict(init_scale=256.0),
-    optimizer=dict(lr=2e-05, type='torch.optim.AdamW', weight_decay=0.01),
-    paramwise_cfg=dict(
-        custom_keys=dict(
-            fusion_layer=dict(lr_mult=0.3),
-            pts_backbone=dict(lr_mult=0.3),
-            pts_neck=dict(lr_mult=0.3))),
+    optimizer=dict(lr=5e-06, type='torch.optim.AdamW', weight_decay=0.01),
     type='AmpOptimWrapper')
 pack_detection_inputs = dict(
     keys=[
@@ -743,7 +733,7 @@ pretrained_checkpoints = dict(
     lidar=
     'https://download.openmmlab.com/mmdetection3d/v1.0.0_models/centerpoint/centerpoint_02pillar_second_secfpn_circlenms_4x8_cyclic_20e_nus/centerpoint_02pillar_second_secfpn_circlenms_4x8_cyclic_20e_nus_20220811_031844-191a3822.pth'
 )
-randomness = dict(seed=20261203)
+randomness = dict(seed=20261210)
 resolved_bev_grid_inputs = (
     (
         -30.0,
@@ -759,7 +749,7 @@ resolved_bev_grid_inputs = (
         0.3,
     ),
 )
-resume = False
+resume = True
 runner_type = 'bevformer_pillars.engine.task_runner.BEVTaskRunner'
 test_cfg = dict(type='mmengine.runner.TestLoop')
 test_dataloader = dict(
@@ -1030,7 +1020,7 @@ test_pipeline = [
         ),
         type='bevformer_pillars.datasets.map_data.PackMapDetInputs'),
 ]
-train_cfg = dict(max_iters=4000, type='IterBasedTrainLoop', val_interval=4000)
+train_cfg = dict(max_iters=4000, type='IterBasedTrainLoop', val_interval=2000)
 train_dataloader = dict(
     batch_size=4,
     dataset=dict(
@@ -1664,7 +1654,7 @@ val_evaluator = [
 validate_bev_grid = True
 visualizer = dict(
     name=
-    'panobench-calibration:{{fileDirname}}/calibrated',
+    'panobench-finetune:{{fileDirname}}/../../work_dirs/panobench_occ_lovasz_resume_20261203/to4000',
     _scope_='mmdet3d',
     type='mmdet3d.visualization.Det3DLocalVisualizer',
     vis_backends=[
@@ -1675,4 +1665,4 @@ voxel_size = [
     0.3,
     6.4,
 ]
-work_dir = '{{fileDirname}}/calibrated'
+work_dir = '{{fileDirname}}/../../work_dirs/panobench_occ_lovasz_resume_20261203/to4000'

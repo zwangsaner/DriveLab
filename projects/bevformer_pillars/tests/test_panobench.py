@@ -5,6 +5,8 @@ import torch
 from mmengine.config import Config
 from mmengine.registry import METRICS, MODELS, TRANSFORMS
 from mmengine.structures import BaseDataElement, InstanceData
+
+from mmdet3d.structures import Det3DDataSample, LiDARInstance3DBoxes, LiDARPoints
 from projects.bevformer_pillars.datasets.occ_data import LoadPanoBenchNuScenes
 from projects.bevformer_pillars.engine.task_runner import configure_task_data
 from projects.bevformer_pillars.tests.helpers import CONFIG_DIR, build_small_model, image_meta
@@ -13,8 +15,6 @@ from projects.bevformer_pillars.tools.prepare_panobench_range import (
     configure_detection_window,
     regrid_view_weights,
 )
-
-from mmdet3d.structures import Det3DDataSample, LiDARInstance3DBoxes, LiDARPoints
 
 
 @pytest.fixture

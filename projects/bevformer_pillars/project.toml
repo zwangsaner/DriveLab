@@ -1,0 +1,14 @@
+[configs]
+single_scale = "bevformer_pillars_r50_nuscenes_single_scale.py"
+temporal = "bevformer_pillars_r50_nuscenes_temporal.py"
+occ_detect = "bevformer_pillars_r50_nuscenes_occ_detect.py"
+detection = "head_transfusion.py"
+map = "head_maptrv2.py"
+occupancy = "head_flashocc.py"
+panobench = "bevformer_pillars_r50_panobench_nuscenes_02m_driving.py"
+
+[experiments]
+weighted = "panobench_metric_finetune_20261202/panobench_weighted.py"
+calibrated = "panobench_metric_finetune_20261202/panobench_calibrated.py"
+to4000 = "panobench_occ_lovasz_resume_20261203/to4000.py"
+to6000 = "panobench_occ_lovasz_resume_20261203/to6000.py"

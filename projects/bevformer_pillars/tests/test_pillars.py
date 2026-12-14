@@ -4,10 +4,10 @@ from copy import deepcopy
 import numpy as np
 import pytest
 import torch
-
-from mmengine.registry import MODELS, TASK_UTILS
-from mmdet3d.structures import LiDARInstance3DBoxes, LiDARPoints
 from mmengine.dataset import Compose
+from mmengine.registry import MODELS, TASK_UTILS
+
+from mmdet3d.structures import LiDARInstance3DBoxes, LiDARPoints
 from projects.bevformer_pillars import PointToPillars
 from projects.bevformer_pillars.datasets.transforms import FilterLidarRange
 from projects.bevformer_pillars.models.encoders.pillar import MaskedPillarFeatureNet, PillarAreaPool, PillarBEVEncoder

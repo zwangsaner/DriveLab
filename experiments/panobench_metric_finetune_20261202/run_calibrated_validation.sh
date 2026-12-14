@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-trial="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-root="$(cd -- "$trial/../.." && pwd)"
+experiment="$(dirname -- "$(realpath -- "${BASH_SOURCE[0]}")")"
+root="$(cd -- "$experiment/../.." && pwd)"
+trial="$root/work_dirs/${experiment##*/}"
+mkdir -p -- "$trial"
 run="$trial/calibrated"
 cd -- "$root"
 python="${UV_PROJECT_ENVIRONMENT:-$root/.venv}/bin/python"
-trackio_python="${TRACKIO_PYTHON-$root/../AccelEngine/.venv/bin/python}"
+trackio_python="${TRACKIO_PYTHON-$python}"
 split=val
 case "${1-}" in
     val|test) split=$1; shift ;;
@@ -16,7 +18,7 @@ export MPLCONFIGDIR="$root/.deps/matplotlib"
 export OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1
 mkdir -p -- "$run"
 started_at=$(date +%s.%N)
-"$python" -u -m bevformer_pillars.tools.test "$trial/panobench_calibrated.py" \
+"$python" -u -m tools test bevformer_pillars "$experiment/panobench_calibrated.py" \
     "$@" --split "$split" --work-dir "$run" >"$run/console.log" 2>&1
 
 if [[ "$split" == test ]]; then
@@ -39,7 +41,7 @@ if [[ "${#scalars[@]}" -ne 1 ]]; then
     exit 1
 fi
 [[ -x "$trackio_python" ]] || exit 0
-"$trackio_python" "$root/bevformer_pillars/tools/track_training.py" \
+"$trackio_python" "$root/projects/bevformer_pillars/tools/track_training.py" \
     --store "$root/work_dirs/trackio" metrics "${scalars[0]}" \
     --name eval-occ-calibrated-20261202 --batch-size 1 \
     --preview-config "$run/panobench_calibrated.py" --preview-unit iter --model-python "$python"
