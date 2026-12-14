@@ -12,6 +12,8 @@
 | 通用训练设置和命令参数 | `drivelab/configs/`、`drivelab/engine/` | [运行配置](../drivelab/configs/runtime.py)、[训练和评估参数](../drivelab/engine/runner_cli.py) |
 | 固定超参数、复现步骤和续训脚本 | [experiments/](../experiments/README.md) | 同一实验的配置与启动脚本放在一起 |
 
+项目组件的完整导入路径以 `projects.<项目名>` 开头，例如 `projects.bevformer_pillars.models.detector.BEVFormerPillarFusion`。实验配置中的类名也使用完整路径。
+
 两个项目可以引用 `drivelab`，彼此独立。共用组件通过参数或子类接收项目差异。例如，两个项目共用地图裁剪和定长采样，融合模型另外生成栅格掩码。新增组件时，先在项目中实现，确认多个项目需要相同的行为后再提取共享部分。
 
 ## 接入新项目
@@ -40,8 +42,6 @@ python -m pytest -q tests projects/my_model/tests
 
 [命令测试](../tests/test_commands.py)会读取每个项目的清单，加载配置并检查工具入口。[目录测试](../tests/test_project_layout.py)检查共享代码和各项目的导入边界。
 
-## 旧项目迁移
+## 实验配置与输出
 
-新代码使用 `projects.bevformer_pillars` 和 `projects.sparse_camera`。根目录保留两个同名兼容包以及指向新位置的 `configs/` 和 `tools/` 链接。历史配置仍可以解析旧类名，避免同一模型被 MMEngine 注册两次。修改实现时只改 `projects/` 下的源文件。
-
-历史实验脚本已移入 `experiments/`。检查点、日志和位置先验保留原有路径。指定 `--experiment` 只改变本次输出目录，配置中指定的输入权重和先验路径保持原值。用已保存的配置继续运行时，如果输出目录与配置所在目录相同，新的配置快照会写进本次运行的时间戳目录。
+实验配置与启动脚本保存在 [experiments/](../experiments/README.md)。指定 `--experiment` 只改变本次输出目录，配置中指定的输入权重和先验路径保持原值。用已保存的配置继续运行时，如果输出目录与配置所在目录相同，新的配置快照会写进本次运行的时间戳目录。

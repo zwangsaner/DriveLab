@@ -6,6 +6,7 @@ from unittest.mock import Mock
 
 import pytest
 from mmengine.config import Config
+from mmengine.registry import MODELS, RUNNERS
 
 from tools.__main__ import ROOT, discover_projects, main
 
@@ -39,9 +40,11 @@ def test_catalog_entries_are_real_and_resolvable():
         ("to6000", "to6000", "panobench_occ_lovasz_resume_20261203/to4000/iter_4000.pth"),
     ],
 )
-def test_archived_experiments_resolve_original_paths(alias, run, checkpoint):
+def test_archived_experiments_resolve_components_and_paths(alias, run, checkpoint):
     config = discover_projects()["bevformer_pillars"][0][alias]
     cfg = Config.fromfile(config)
+    assert MODELS.get(cfg.model.type) is not None
+    assert RUNNERS.get(cfg.runner_type) is not None
     assert Path(cfg.work_dir).resolve() == ROOT / "work_dirs" / config.parent.name / run
     assert Path(cfg.load_from).resolve() == ROOT / "work_dirs" / checkpoint
     if alias.startswith("to"):

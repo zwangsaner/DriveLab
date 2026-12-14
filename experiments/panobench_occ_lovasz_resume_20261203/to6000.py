@@ -4,7 +4,7 @@ bbox_evaluator = dict(
     data_root='{{$NUSCENES_ROOT:{{fileDirname}}/../../.deps/panobench/nuscenes-keyframes}}',
     metric='bbox',
     type=
-    'bevformer_pillars.evaluation.detection_metric.EgoNuScenesMetric')
+    'projects.bevformer_pillars.evaluation.detection_metric.EgoNuScenesMetric')
 bbox_voxel_size = [
     0.6,
     0.6,
@@ -63,7 +63,7 @@ detection_transforms = [
             450,
         ),
         type=
-        'bevformer_pillars.datasets.transforms.LoadCroppedMultiViewImages'
+        'projects.bevformer_pillars.datasets.transforms.LoadCroppedMultiViewImages'
     ),
     dict(
         coord_type='LIDAR',
@@ -77,14 +77,14 @@ detection_transforms = [
         remove_close=True,
         sweeps_num=9,
         type=
-        'bevformer_pillars.datasets.transforms.LoadAlignedLidarSweeps',
+        'projects.bevformer_pillars.datasets.transforms.LoadAlignedLidarSweeps',
         use_dim=5),
     dict(
         _scope_='mmdet3d',
         type='mmdet3d.datasets.transforms.LoadAnnotations3D',
         with_bbox_3d=True,
         with_label_3d=True),
-    dict(type='bevformer_pillars.datasets.transforms.ToKeyEgo'),
+    dict(type='projects.bevformer_pillars.datasets.transforms.ToKeyEgo'),
     dict(
         rot_range=[
             -0.7854,
@@ -100,11 +100,11 @@ detection_transforms = [
             0.0,
         ],
         type=
-        'bevformer_pillars.datasets.transforms.BEVFusionGlobalRotScaleTrans'
+        'projects.bevformer_pillars.datasets.transforms.BEVFusionGlobalRotScaleTrans'
     ),
     dict(
         prob=0.5,
-        type='bevformer_pillars.datasets.transforms.RandomLateralFlip'
+        type='projects.bevformer_pillars.datasets.transforms.RandomLateralFlip'
     ),
     dict(
         point_cloud_range=[
@@ -115,7 +115,7 @@ detection_transforms = [
             30.0,
             5.4,
         ],
-        type='bevformer_pillars.datasets.transforms.FilterLidarRange'
+        type='projects.bevformer_pillars.datasets.transforms.FilterLidarRange'
     ),
     dict(
         classes=(
@@ -135,7 +135,7 @@ detection_transforms = [
     dict(
         max_drop=0.1,
         type=
-        'bevformer_pillars.datasets.transforms.RandomPointThinning'),
+        'projects.bevformer_pillars.datasets.transforms.RandomPointThinning'),
     dict(_scope_='mmdet3d', type='mmdet3d.datasets.transforms.PointShuffle'),
 ]
 env_cfg = dict(
@@ -167,7 +167,7 @@ flashocc_head = dict(
         30.0,
         10.0,
     ),
-    type='bevformer_pillars.models.heads.occ_head.FlashOCCHead2D',
+    type='projects.bevformer_pillars.models.heads.occ_head.FlashOCCHead2D',
     z_range=(
         -2.0,
         4.4,
@@ -193,7 +193,7 @@ map_evaluator = dict(
         30.0,
         5.4,
     ],
-    type='bevformer_pillars.evaluation.map_metric.VectorMapMetric',
+    type='projects.bevformer_pillars.evaluation.map_metric.VectorMapMetric',
     version='v1.0-trainval')
 map_target = dict(
     bev_grid_range=[
@@ -218,7 +218,7 @@ map_target = dict(
         30.0,
         5.4,
     ],
-    type='bevformer_pillars.datasets.map_data.LoadNuScenesMapVectors',
+    type='projects.bevformer_pillars.datasets.map_data.LoadNuScenesMapVectors',
     version='v1.0-trainval')
 model = dict(
     bbox_head=dict(
@@ -240,7 +240,7 @@ model = dict(
             ],
             score_threshold=0.0,
             type=
-            'bevformer_pillars.models.heads.detection_head.AlignedTransFusionBBoxCoder',
+            'projects.bevformer_pillars.models.heads.detection_head.AlignedTransFusionBBoxCoder',
             voxel_size=[
                 0.6,
                 0.6,
@@ -278,7 +278,7 @@ model = dict(
             pos_encoding_cfg=dict(input_channel=2, num_pos_feats=128),
             self_attn_cfg=dict(dropout=0.1, embed_dims=128, num_heads=8),
             type=
-            'bevformer_pillars.models.heads.transfusion_decoder.TransformerDecoderLayer'
+            'projects.bevformer_pillars.models.heads.transfusion_decoder.TransformerDecoderLayer'
         ),
         hidden_channel=128,
         in_channels=256,
@@ -334,12 +334,12 @@ model = dict(
                     _scope_='mmdet3d',
                     type='mmdet3d.structures.ops.BboxOverlaps3D'),
                 iou_cost=dict(
-                    type='bevformer_pillars.models.heads.transfusion_boxes.IoU3DCost',
+                    type='projects.bevformer_pillars.models.heads.transfusion_boxes.IoU3DCost',
                     weight=0.25),
                 reg_cost=dict(
-                    type='bevformer_pillars.models.heads.transfusion_boxes.BBoxBEVL1Cost',
+                    type='projects.bevformer_pillars.models.heads.transfusion_boxes.BBoxBEVL1Cost',
                     weight=0.25),
-                type='bevformer_pillars.models.heads.transfusion_boxes.HungarianAssigner3D'),
+                type='projects.bevformer_pillars.models.heads.transfusion_boxes.HungarianAssigner3D'),
             code_weights=[
                 1.0,
                 1.0,
@@ -376,7 +376,7 @@ model = dict(
                 6.4,
             ]),
         type=
-        'bevformer_pillars.models.heads.detection_head.AlignedTransFusionHead'
+        'projects.bevformer_pillars.models.heads.detection_head.AlignedTransFusionHead'
     ),
     camera_pretrained=None,
     data_preprocessor=dict(
@@ -401,7 +401,7 @@ model = dict(
             256,
         ],
         out_channels=256,
-        type='bevformer_pillars.models.fusion.ConvFuser'),
+        type='projects.bevformer_pillars.models.fusion.ConvFuser'),
     img_backbone=dict(
         depth=50,
         frozen_stages=-1,
@@ -425,7 +425,7 @@ model = dict(
         ],
         num_outs=2,
         out_channels=256,
-        type='bevformer_pillars.models.encoders.image_fpn.GeneralizedLSSFPN',
+        type='projects.bevformer_pillars.models.encoders.image_fpn.GeneralizedLSSFPN',
         upsample_cfg=dict(align_corners=False, mode='bilinear')),
     lidar_pretrained=None,
     map_head=dict(
@@ -455,7 +455,7 @@ model = dict(
             30.0,
             5.4,
         ],
-        type='bevformer_pillars.models.heads.map_head.MapTRv2Head'),
+        type='projects.bevformer_pillars.models.heads.map_head.MapTRv2Head'),
     occ_bev_grad_scale=1.0,
     occ_head=dict(
         bev_grid_range=[
@@ -485,7 +485,7 @@ model = dict(
             30.0,
             10.0,
         ),
-        type='bevformer_pillars.models.heads.occ_head.FlashOCCHead2D',
+        type='projects.bevformer_pillars.models.heads.occ_head.FlashOCCHead2D',
         z_range=(
             -2.0,
             4.4,
@@ -508,7 +508,7 @@ model = dict(
             30.0,
             5.4,
         ],
-        type='bevformer_pillars.models.encoders.pillar.PointToPillars',
+        type='projects.bevformer_pillars.models.encoders.pillar.PointToPillars',
         valid_range=[
             -30.0,
             -30.0,
@@ -563,7 +563,7 @@ model = dict(
         with_cluster_center=True,
         with_voxel_center=True),
     trainable_modules=('occ_head', ),
-    type='bevformer_pillars.models.detector.BEVFormerPillarFusion',
+    type='projects.bevformer_pillars.models.detector.BEVFormerPillarFusion',
     view_transform=dict(
         bev_shape=[
             184,
@@ -586,7 +586,7 @@ model = dict(
             5.4,
         ],
         type=
-        'bevformer_pillars.models.encoders.view_transform.SingleFrameBEVFormer'
+        'projects.bevformer_pillars.models.encoders.view_transform.SingleFrameBEVFormer'
     ))
 occ_evaluator = dict(
     free_class=0,
@@ -624,12 +624,12 @@ occ_evaluator = dict(
             10.0,
         ),
         type=
-        'bevformer_pillars.datasets.occ_data.LoadPanoBenchNuScenes',
+        'projects.bevformer_pillars.datasets.occ_data.LoadPanoBenchNuScenes',
         z_range=(
             -2.0,
             4.4,
         )),
-    type='bevformer_pillars.evaluation.occ_metric.Occ3DMetric')
+    type='projects.bevformer_pillars.evaluation.occ_metric.Occ3DMetric')
 occ_target = dict(
     bev_grid_range=[
         -30.0,
@@ -661,7 +661,7 @@ occ_target = dict(
         30.0,
         10.0,
     ),
-    type='bevformer_pillars.datasets.occ_data.LoadPanoBenchNuScenes',
+    type='projects.bevformer_pillars.datasets.occ_data.LoadPanoBenchNuScenes',
     z_range=(
         -2.0,
         4.4,
@@ -703,7 +703,7 @@ pack_detection_inputs = dict(
         'occ_gt_path',
         'scene_name',
     ),
-    type='bevformer_pillars.datasets.map_data.PackMapDetInputs')
+    type='projects.bevformer_pillars.datasets.map_data.PackMapDetInputs')
 param_scheduler = None
 pillar_grid_range = [
     -30.0,
@@ -750,7 +750,7 @@ resolved_bev_grid_inputs = (
     ),
 )
 resume = True
-runner_type = 'bevformer_pillars.engine.task_runner.BEVTaskRunner'
+runner_type = 'projects.bevformer_pillars.engine.task_runner.BEVTaskRunner'
 test_cfg = dict(type='mmengine.runner.TestLoop')
 test_dataloader = dict(
     batch_size=1,
@@ -802,7 +802,7 @@ test_dataloader = dict(
                     450,
                 ),
                 type=
-                'bevformer_pillars.datasets.transforms.LoadCroppedMultiViewImages'
+                'projects.bevformer_pillars.datasets.transforms.LoadCroppedMultiViewImages'
             ),
             dict(
                 coord_type='LIDAR',
@@ -817,9 +817,9 @@ test_dataloader = dict(
                 sweeps_num=0,
                 test_mode=True,
                 type=
-                'bevformer_pillars.datasets.transforms.LoadAlignedLidarSweeps',
+                'projects.bevformer_pillars.datasets.transforms.LoadAlignedLidarSweeps',
                 use_dim=5),
-            dict(type='bevformer_pillars.datasets.transforms.ToKeyEgo'
+            dict(type='projects.bevformer_pillars.datasets.transforms.ToKeyEgo'
                  ),
             dict(
                 point_cloud_range=[
@@ -831,7 +831,7 @@ test_dataloader = dict(
                     5.4,
                 ],
                 type=
-                'bevformer_pillars.datasets.transforms.FilterLidarRange'
+                'projects.bevformer_pillars.datasets.transforms.FilterLidarRange'
             ),
             dict(
                 keys=[
@@ -863,7 +863,7 @@ test_dataloader = dict(
                     'scene_name',
                 ),
                 type=
-                'bevformer_pillars.datasets.map_data.PackMapDetInputs'
+                'projects.bevformer_pillars.datasets.map_data.PackMapDetInputs'
             ),
         ],
         test_mode=True,
@@ -881,7 +881,7 @@ test_evaluator = [
         '{{$NUSCENES_ROOT:{{fileDirname}}/../../.deps/panobench/nuscenes-keyframes}}',
         metric='bbox',
         type=
-        'bevformer_pillars.evaluation.detection_metric.EgoNuScenesMetric'
+        'projects.bevformer_pillars.evaluation.detection_metric.EgoNuScenesMetric'
     ),
     dict(
         data_root=
@@ -895,7 +895,7 @@ test_evaluator = [
             30.0,
             5.4,
         ],
-        type='bevformer_pillars.evaluation.map_metric.VectorMapMetric',
+        type='projects.bevformer_pillars.evaluation.map_metric.VectorMapMetric',
         version='v1.0-trainval'),
     dict(
         free_class=0,
@@ -933,12 +933,12 @@ test_evaluator = [
                 10.0,
             ),
             type=
-            'bevformer_pillars.datasets.occ_data.LoadPanoBenchNuScenes',
+            'projects.bevformer_pillars.datasets.occ_data.LoadPanoBenchNuScenes',
             z_range=(
                 -2.0,
                 4.4,
             )),
-        type='bevformer_pillars.evaluation.occ_metric.Occ3DMetric'),
+        type='projects.bevformer_pillars.evaluation.occ_metric.Occ3DMetric'),
 ]
 test_pipeline = [
     dict(
@@ -960,7 +960,7 @@ test_pipeline = [
             450,
         ),
         type=
-        'bevformer_pillars.datasets.transforms.LoadCroppedMultiViewImages'
+        'projects.bevformer_pillars.datasets.transforms.LoadCroppedMultiViewImages'
     ),
     dict(
         coord_type='LIDAR',
@@ -975,9 +975,9 @@ test_pipeline = [
         sweeps_num=9,
         test_mode=True,
         type=
-        'bevformer_pillars.datasets.transforms.LoadAlignedLidarSweeps',
+        'projects.bevformer_pillars.datasets.transforms.LoadAlignedLidarSweeps',
         use_dim=5),
-    dict(type='bevformer_pillars.datasets.transforms.ToKeyEgo'),
+    dict(type='projects.bevformer_pillars.datasets.transforms.ToKeyEgo'),
     dict(
         point_cloud_range=[
             -30.0,
@@ -987,7 +987,7 @@ test_pipeline = [
             30.0,
             5.4,
         ],
-        type='bevformer_pillars.datasets.transforms.FilterLidarRange'
+        type='projects.bevformer_pillars.datasets.transforms.FilterLidarRange'
     ),
     dict(
         keys=[
@@ -1018,7 +1018,7 @@ test_pipeline = [
             'occ_gt_path',
             'scene_name',
         ),
-        type='bevformer_pillars.datasets.map_data.PackMapDetInputs'),
+        type='projects.bevformer_pillars.datasets.map_data.PackMapDetInputs'),
 ]
 train_cfg = dict(max_iters=6000, type='IterBasedTrainLoop', val_interval=2000)
 train_dataloader = dict(
@@ -1079,7 +1079,7 @@ train_dataloader = dict(
                         450,
                     ),
                     type=
-                    'bevformer_pillars.datasets.transforms.LoadCroppedMultiViewImages'
+                    'projects.bevformer_pillars.datasets.transforms.LoadCroppedMultiViewImages'
                 ),
                 dict(
                     coord_type='LIDAR',
@@ -1093,7 +1093,7 @@ train_dataloader = dict(
                     remove_close=True,
                     sweeps_num=0,
                     type=
-                    'bevformer_pillars.datasets.transforms.LoadAlignedLidarSweeps',
+                    'projects.bevformer_pillars.datasets.transforms.LoadAlignedLidarSweeps',
                     use_dim=5),
                 dict(
                     _scope_='mmdet3d',
@@ -1102,7 +1102,7 @@ train_dataloader = dict(
                     with_label_3d=True),
                 dict(
                     type=
-                    'bevformer_pillars.datasets.transforms.ToKeyEgo'),
+                    'projects.bevformer_pillars.datasets.transforms.ToKeyEgo'),
                 dict(
                     rot_range=[
                         -0.7854,
@@ -1118,12 +1118,12 @@ train_dataloader = dict(
                         0.0,
                     ],
                     type=
-                    'bevformer_pillars.datasets.transforms.BEVFusionGlobalRotScaleTrans'
+                    'projects.bevformer_pillars.datasets.transforms.BEVFusionGlobalRotScaleTrans'
                 ),
                 dict(
                     prob=0.5,
                     type=
-                    'bevformer_pillars.datasets.transforms.RandomLateralFlip'
+                    'projects.bevformer_pillars.datasets.transforms.RandomLateralFlip'
                 ),
                 dict(
                     point_cloud_range=[
@@ -1135,7 +1135,7 @@ train_dataloader = dict(
                         5.4,
                     ],
                     type=
-                    'bevformer_pillars.datasets.transforms.FilterLidarRange'
+                    'projects.bevformer_pillars.datasets.transforms.FilterLidarRange'
                 ),
                 dict(
                     classes=(
@@ -1155,7 +1155,7 @@ train_dataloader = dict(
                 dict(
                     max_drop=0.1,
                     type=
-                    'bevformer_pillars.datasets.transforms.RandomPointThinning'
+                    'projects.bevformer_pillars.datasets.transforms.RandomPointThinning'
                 ),
                 dict(_scope_='mmdet3d', type='mmdet3d.datasets.transforms.PointShuffle'),
                 dict(
@@ -1183,7 +1183,7 @@ train_dataloader = dict(
                         5.4,
                     ],
                     type=
-                    'bevformer_pillars.datasets.map_data.LoadNuScenesMapVectors',
+                    'projects.bevformer_pillars.datasets.map_data.LoadNuScenesMapVectors',
                     version='v1.0-trainval'),
                 dict(
                     bev_grid_range=[
@@ -1217,7 +1217,7 @@ train_dataloader = dict(
                         10.0,
                     ),
                     type=
-                    'bevformer_pillars.datasets.occ_data.LoadPanoBenchNuScenes',
+                    'projects.bevformer_pillars.datasets.occ_data.LoadPanoBenchNuScenes',
                     z_range=(
                         -2.0,
                         4.4,
@@ -1254,7 +1254,7 @@ train_dataloader = dict(
                         'scene_name',
                     ),
                     type=
-                    'bevformer_pillars.datasets.map_data.PackMapDetInputs'
+                    'projects.bevformer_pillars.datasets.map_data.PackMapDetInputs'
                 ),
             ],
             _scope_='mmdet3d',
@@ -1291,7 +1291,7 @@ train_pipeline = [
             450,
         ),
         type=
-        'bevformer_pillars.datasets.transforms.LoadCroppedMultiViewImages'
+        'projects.bevformer_pillars.datasets.transforms.LoadCroppedMultiViewImages'
     ),
     dict(
         coord_type='LIDAR',
@@ -1305,14 +1305,14 @@ train_pipeline = [
         remove_close=True,
         sweeps_num=0,
         type=
-        'bevformer_pillars.datasets.transforms.LoadAlignedLidarSweeps',
+        'projects.bevformer_pillars.datasets.transforms.LoadAlignedLidarSweeps',
         use_dim=5),
     dict(
         _scope_='mmdet3d',
         type='mmdet3d.datasets.transforms.LoadAnnotations3D',
         with_bbox_3d=True,
         with_label_3d=True),
-    dict(type='bevformer_pillars.datasets.transforms.ToKeyEgo'),
+    dict(type='projects.bevformer_pillars.datasets.transforms.ToKeyEgo'),
     dict(
         rot_range=[
             -0.7854,
@@ -1328,11 +1328,11 @@ train_pipeline = [
             0.0,
         ],
         type=
-        'bevformer_pillars.datasets.transforms.BEVFusionGlobalRotScaleTrans'
+        'projects.bevformer_pillars.datasets.transforms.BEVFusionGlobalRotScaleTrans'
     ),
     dict(
         prob=0.5,
-        type='bevformer_pillars.datasets.transforms.RandomLateralFlip'
+        type='projects.bevformer_pillars.datasets.transforms.RandomLateralFlip'
     ),
     dict(
         point_cloud_range=[
@@ -1343,7 +1343,7 @@ train_pipeline = [
             30.0,
             5.4,
         ],
-        type='bevformer_pillars.datasets.transforms.FilterLidarRange'
+        type='projects.bevformer_pillars.datasets.transforms.FilterLidarRange'
     ),
     dict(
         classes=(
@@ -1363,7 +1363,7 @@ train_pipeline = [
     dict(
         max_drop=0.1,
         type=
-        'bevformer_pillars.datasets.transforms.RandomPointThinning'),
+        'projects.bevformer_pillars.datasets.transforms.RandomPointThinning'),
     dict(_scope_='mmdet3d', type='mmdet3d.datasets.transforms.PointShuffle'),
     dict(
         bev_grid_range=[
@@ -1390,7 +1390,7 @@ train_pipeline = [
             5.4,
         ],
         type=
-        'bevformer_pillars.datasets.map_data.LoadNuScenesMapVectors',
+        'projects.bevformer_pillars.datasets.map_data.LoadNuScenesMapVectors',
         version='v1.0-trainval'),
     dict(
         bev_grid_range=[
@@ -1424,7 +1424,7 @@ train_pipeline = [
             10.0,
         ),
         type=
-        'bevformer_pillars.datasets.occ_data.LoadPanoBenchNuScenes',
+        'projects.bevformer_pillars.datasets.occ_data.LoadPanoBenchNuScenes',
         z_range=(
             -2.0,
             4.4,
@@ -1460,7 +1460,7 @@ train_pipeline = [
             'occ_gt_path',
             'scene_name',
         ),
-        type='bevformer_pillars.datasets.map_data.PackMapDetInputs'),
+        type='projects.bevformer_pillars.datasets.map_data.PackMapDetInputs'),
 ]
 val_cfg = dict(type='mmengine.runner.ValLoop')
 val_dataloader = dict(
@@ -1513,7 +1513,7 @@ val_dataloader = dict(
                     450,
                 ),
                 type=
-                'bevformer_pillars.datasets.transforms.LoadCroppedMultiViewImages'
+                'projects.bevformer_pillars.datasets.transforms.LoadCroppedMultiViewImages'
             ),
             dict(
                 coord_type='LIDAR',
@@ -1528,9 +1528,9 @@ val_dataloader = dict(
                 sweeps_num=0,
                 test_mode=True,
                 type=
-                'bevformer_pillars.datasets.transforms.LoadAlignedLidarSweeps',
+                'projects.bevformer_pillars.datasets.transforms.LoadAlignedLidarSweeps',
                 use_dim=5),
-            dict(type='bevformer_pillars.datasets.transforms.ToKeyEgo'
+            dict(type='projects.bevformer_pillars.datasets.transforms.ToKeyEgo'
                  ),
             dict(
                 point_cloud_range=[
@@ -1542,7 +1542,7 @@ val_dataloader = dict(
                     5.4,
                 ],
                 type=
-                'bevformer_pillars.datasets.transforms.FilterLidarRange'
+                'projects.bevformer_pillars.datasets.transforms.FilterLidarRange'
             ),
             dict(
                 keys=[
@@ -1574,7 +1574,7 @@ val_dataloader = dict(
                     'scene_name',
                 ),
                 type=
-                'bevformer_pillars.datasets.map_data.PackMapDetInputs'
+                'projects.bevformer_pillars.datasets.map_data.PackMapDetInputs'
             ),
         ],
         test_mode=True,
@@ -1592,7 +1592,7 @@ val_evaluator = [
         '{{$NUSCENES_ROOT:{{fileDirname}}/../../.deps/panobench/nuscenes-keyframes}}',
         metric='bbox',
         type=
-        'bevformer_pillars.evaluation.detection_metric.EgoNuScenesMetric'
+        'projects.bevformer_pillars.evaluation.detection_metric.EgoNuScenesMetric'
     ),
     dict(
         data_root=
@@ -1606,7 +1606,7 @@ val_evaluator = [
             30.0,
             5.4,
         ],
-        type='bevformer_pillars.evaluation.map_metric.VectorMapMetric',
+        type='projects.bevformer_pillars.evaluation.map_metric.VectorMapMetric',
         version='v1.0-trainval'),
     dict(
         free_class=0,
@@ -1644,12 +1644,12 @@ val_evaluator = [
                 10.0,
             ),
             type=
-            'bevformer_pillars.datasets.occ_data.LoadPanoBenchNuScenes',
+            'projects.bevformer_pillars.datasets.occ_data.LoadPanoBenchNuScenes',
             z_range=(
                 -2.0,
                 4.4,
             )),
-        type='bevformer_pillars.evaluation.occ_metric.Occ3DMetric'),
+        type='projects.bevformer_pillars.evaluation.occ_metric.Occ3DMetric'),
 ]
 validate_bev_grid = True
 visualizer = dict(

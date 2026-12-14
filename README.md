@@ -46,7 +46,7 @@ python -m tools test sparse_camera mdc610 work_dirs/sparse_camera/baseline/epoch
 | [experiments/](experiments/README.md) | 可复现实验的配置和启动脚本 |
 | `work_dirs/` | 本地日志、检查点、Trackio 数据和导出文件，Git 忽略此目录 |
 
-[新增项目与旧路径兼容](docs/architecture.md) · [权重提取与 ONNX 验证](docs/deployment.md)
+[项目结构与接入](docs/architecture.md) · [权重提取与 ONNX 验证](docs/deployment.md)
 
 ## 测试
 
